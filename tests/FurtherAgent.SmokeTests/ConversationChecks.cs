@@ -48,6 +48,8 @@ internal static class ConversationChecks
         var native = await CodexSessionCatalog.ReadNativeAsync(server, default);
         check(native.Select(thread => thread.Id).SequenceEqual(new[] { "ordinary", "archived", "older" }) && native[0].Title == "Guardian review",
             "native catalog excludes internal records without rollouts and retains normal and archived user chats");
+        check(native[2].Title == "older title…" && SessionInfo.FormatListLabel(new string('a', 158) + "📎extra").Length == 159,
+            "native title fallback stays on one bounded line and never splits a surrogate pair");
         check(server.Calls.Select(call => (call["archived"]!.GetValue<bool>(), call["cursor"]?.GetValue<string>())).SequenceEqual(
             new (bool, string?)[] { (false, null), (false, "next"), (true, null) }) &&
             server.Calls.All(call => call["useStateDbOnly"]!.GetValue<bool>() &&
@@ -73,7 +75,7 @@ internal static class ConversationChecks
                           {"id":"ordinary","name":"Guardian review","updatedAt":15,"recencyAt":30,"source":"vscode"}],"nextCursor":"next"}
                 """ : """
                 {"data":[{"id":"worker","name":"worker","updatedAt":17,"parentThreadId":"ordinary"},
-                          {"id":"older","preview":"older title","updatedAt":10,"source":"appServer"}],"nextCursor":null}
+                          {"id":"older","preview":"older title\nsecond line of the prompt","updatedAt":10,"source":"appServer"}],"nextCursor":null}
                 """;
             return Task.FromResult(JsonNode.Parse(page)!);
         }

@@ -10,7 +10,9 @@ public sealed class WorkspaceGroup
     public List<WorkspaceSession> Sessions { get; init; } = [];
     public bool IsExpanded { get; set; } = true;
     public bool IsSelected { get; set; }
-    public string Heading => $"{Name} ({Sessions.Count})";
+    public string DisplayName => SessionInfo.FormatListLabel(Name);
+    public string DisplayPath => SessionInfo.FormatListLabel(Path);
+    public string Heading => $"{DisplayName} ({Sessions.Count})";
     public static string Key(string path)
     {
         if (path.Length > 1 && (path[1] == ':' || path.StartsWith("\\\\"))) return path.Replace('/', '\\').TrimEnd('\\').ToUpperInvariant();
@@ -48,6 +50,7 @@ public sealed class WorkspaceGroup
 public sealed class WorkspaceSession(SessionInfo info)
 {
     public SessionInfo Info { get; } = info;
+    public string DisplayTitle { get; } = SessionInfo.FormatListLabel(info.Title);
     public bool IsSelected { get; set; }
     public bool IsExpanded { get; set; }
 }

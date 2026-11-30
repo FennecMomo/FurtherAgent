@@ -156,6 +156,19 @@ static class Program
             WorkspaceGroup.Build(desktopSessions, [], "无工作空间", null, desktopGroups).Single() is { IsExpanded: true, Sessions.Count: 2 } &&
             WorkspaceGroup.Build(desktopSessions, [], "wo-d", null).Count == 0,
             "projectless group keeps its own collapse state and only its displayed group name matches workspace search");
+
+        const string searchTail = "needle after the display limit";
+        string longTitle = "Project notes " + new string('a', 300000) + "\r\n" + searchTail;
+        var longSession = new SessionInfo("long-title", longTitle, "2026-11-30", @"C:\Projects\demo");
+        var longWorkspace = new WorkspaceInfo("demo", "Project " + new string('b', 10000) + "\nSecondary line", longSession.Cwd);
+        var longGroup = WorkspaceGroup.Build([longSession], [longWorkspace], searchTail, longSession.Id).Single();
+        var row = longGroup.Sessions.Single();
+        var label = new TextBlock { Text = row.DisplayTitle, TextTrimming = TextTrimming.CharacterEllipsis };
+        label.Measure(new Size(160, double.PositiveInfinity));
+        Require(row.Info.Title == longTitle && row.IsSelected && row.DisplayTitle.Length is > 0 and <= 160 &&
+            !row.DisplayTitle.Contains('\n') && !row.DisplayTitle.Contains('\r') && label.DesiredSize.Height is > 0 and < 50 &&
+            longGroup.Heading.Length < 220 && !longGroup.Heading.Contains('\n'),
+            "long multiline titles stay searchable and selected while tree labels measure as a bounded single line");
     }
 
     static void CheckLinkedFileReferences()

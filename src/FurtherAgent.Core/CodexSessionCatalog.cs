@@ -36,7 +36,7 @@ internal static class CodexSessionCatalog
                 string? id = Text(thread["id"]);
                 if (string.IsNullOrWhiteSpace(id) || IsInternal(thread)) continue;
                 string? title = Text(thread["name"]);
-                if (string.IsNullOrWhiteSpace(title)) title = Text(thread["preview"]);
+                if (string.IsNullOrWhiteSpace(title)) title = SessionInfo.FormatListLabel(Text(thread["preview"]));
                 sessions.TryAdd(id, new(id, title ?? "", (thread["recencyAt"] ?? thread["updatedAt"])?.ToString() ?? "", Text(thread["cwd"]) ?? ""));
             }
             cursor = Text(result["nextCursor"]);

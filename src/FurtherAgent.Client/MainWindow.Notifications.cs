@@ -65,7 +65,7 @@ public partial class MainWindow
         selectedId = completion.SessionId; current = null; promptSignature = null;
         Composer.Text = drafts.GetValueOrDefault(selectedId, "");
         int version = ++selectionVersion; SetSessionEnabled(false);
-        SessionTitle.Text = completion.Title; SessionMeta.Text = "正在打开已完成的会话…";
+        SessionTitle.Text = SessionInfo.FormatListLabel(completion.Title); SessionMeta.Text = "正在打开已完成的会话…";
         try
         {
             var view = Json.Read<SessionView>(await SessionHistory.ReadAsync(device.Remote.Peer, "attach", new { id = completion.SessionId }));

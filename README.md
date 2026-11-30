@@ -1,5 +1,7 @@
 # FurtherAgent
 
+**Windows 0.18.3** 修复远端会话列表返回超长标题时，桌面端排版卡住的问题。侧栏标题使用单行摘要，会话树按可见区域渲染。
+
 **0.18.2 / Android 0.14.8** Codex 会话列表会按原生来源过滤内部审查和子代理，并把 Codex 标记为无工作空间的会话显示在「无工作空间」。
 
 **0.18.1 / Android 0.14.7** Codex 回复里的本地图片、GIF 和 HTML 文件链接显示为文字预览按钮，点击后下载原文件。Windows 主窗口、Mini 和 Android 均可使用。[文件与图片交互](docs/File-Transfer.md)

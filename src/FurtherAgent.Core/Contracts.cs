@@ -33,6 +33,19 @@ public record SessionInfo(string Id, string Title, string UpdatedAt, string Cwd 
     [JsonIgnore]
     public string WorkspacePath => IsProjectless ? "" : Cwd;
     public string Workspace => IsProjectless ? "无工作空间" : string.IsNullOrWhiteSpace(Cwd) ? "工作区未知" : Cwd;
+    public static string FormatListLabel(string? text)
+    {
+        const int limit = 160;
+        if (string.IsNullOrEmpty(text)) return "";
+        var leading = text.AsSpan(0, Math.Min(text.Length, limit + 1)).TrimStart();
+        int lineBreak = leading.IndexOfAny("\r\n\v\f\u0085\u2028\u2029");
+        var line = (lineBreak < 0 ? leading : leading[..lineBreak]).TrimEnd();
+        if (line.IsEmpty) return "";
+        if (lineBreak < 0 && text.Length <= limit) return line.ToString();
+        int length = Math.Min(line.Length, limit - 1);
+        if (char.IsHighSurrogate(line[length - 1])) length--;
+        return string.Concat(line[..length], "…");
+    }
     public static DateTimeOffset ParseTime(string text)
     {
         if (double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var n) && double.IsFinite(n))

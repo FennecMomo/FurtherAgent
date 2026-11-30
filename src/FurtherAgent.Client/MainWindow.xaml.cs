@@ -414,7 +414,7 @@ public partial class MainWindow : Window
         ClearAttachments(); SaveDraft(); ShowConversations(); ModelOverlay.Visibility = Visibility.Collapsed;
         int version = ++selectionVersion;
         selectedId = session.Id; Composer.Text = drafts.GetValueOrDefault(session.Id, ""); current = null; promptSignature = null; SetSessionEnabled(false);
-        PromptBorder.Visibility = Visibility.Collapsed; SessionTitle.Text = session.Title; SessionMeta.Text = "正在读取远端会话…";
+        PromptBorder.Visibility = Visibility.Collapsed; SessionTitle.Text = SessionInfo.FormatListLabel(session.Title); SessionMeta.Text = "正在读取远端会话…";
         try
         {
             var view = device is null
@@ -485,7 +485,8 @@ public partial class MainWindow : Window
         current = view; UpdateHistoryActions(); ModelButton.Content = string.IsNullOrWhiteSpace(view.Model) ? "模型与模式" : (view.Mode == "plan" ? "Plan" : "Build") + " · " + view.Model;
         var (referencedFiles, inlineImages) = ReferencedChatFiles(view);
         RenderOutputFiles(view, referencedFiles);
-        ModelButton.ToolTip = "模型与模式 · " + (view.Model ?? "打开会话后设置，远端需支持此功能"); SessionTitle.Text = string.IsNullOrWhiteSpace(view.Title) ? SessionTitle.Text : view.Title;
+        ModelButton.ToolTip = "模型与模式 · " + (view.Model ?? "打开会话后设置，远端需支持此功能");
+        if (SessionInfo.FormatListLabel(view.Title) is { Length: > 0 } title) SessionTitle.Text = title;
         SessionMeta.Text = $"{view.Cwd}\n" + (view.StatusDetail ?? $"{(view.Status == "active" ? "执行中" : "等待指令")} · 桌面实时同步");
         var builder = new StringBuilder();
         foreach (var message in view.Messages.Select(ChatPresentation.Display)) builder.AppendLine($"{message.Role}\n{message.Text}\n{message.Detail}\n{(message.Operations is null ? "" : Json.Node(message.Operations).ToJsonString())}\n");
