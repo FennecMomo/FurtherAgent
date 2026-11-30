@@ -6,6 +6,7 @@ public sealed class WorkspaceGroup
 {
     public string Name { get; init; } = "";
     public string Path { get; init; } = "";
+    public bool IsProjectless { get; init; }
     public List<WorkspaceSession> Sessions { get; init; } = [];
     public bool IsExpanded { get; set; } = true;
     public bool IsSelected { get; set; }
@@ -19,13 +20,17 @@ public sealed class WorkspaceGroup
     public static IReadOnlyList<WorkspaceGroup> Build(IEnumerable<SessionInfo> sessions, IEnumerable<WorkspaceInfo> workspaces, string search, string? selected,
         IReadOnlyList<WorkspaceGroup>? previous = null)
     {
-        var groups = new Dictionary<string, WorkspaceGroup>();
+        var groups = new Dictionary<(bool IsProjectless, string Path), WorkspaceGroup>();
         foreach (var workspace in workspaces)
-            groups.TryAdd(Key(workspace.Path), new() { Name = workspace.Name, Path = workspace.Path });
+            groups.TryAdd((false, Key(workspace.Path)), new() { Name = workspace.Name, Path = workspace.Path });
         foreach (var session in sessions.OrderByDescending(s => s.SortTime).ThenBy(s => s.Id))
         {
-            string key = Key(session.Cwd);
-            if (!groups.TryGetValue(key, out var group)) groups[key] = group = new() { Name = FolderName(session.Cwd), Path = session.Cwd };
+            string path = session.WorkspacePath;
+            var key = (session.IsProjectless, Key(path));
+            if (!groups.TryGetValue(key, out var group)) groups[key] = group = new()
+            {
+                Name = session.IsProjectless ? "无工作空间" : FolderName(path), Path = path, IsProjectless = session.IsProjectless
+            };
             group.Sessions.Add(new(session) { IsSelected = session.Id == selected });
         }
         var result = new List<WorkspaceGroup>(); search = search.Trim();
@@ -34,8 +39,8 @@ public sealed class WorkspaceGroup
             bool match = group.Name.Contains(search, StringComparison.OrdinalIgnoreCase) || group.Path.Contains(search, StringComparison.OrdinalIgnoreCase);
             var rows = match ? group.Sessions : group.Sessions.Where(s => s.Info.Title.Contains(search, StringComparison.OrdinalIgnoreCase)).ToList();
             if (!match && rows.Count == 0) continue;
-            var old = previous?.FirstOrDefault(g => Key(g.Path) == key);
-            result.Add(new() { Name = group.Name, Path = group.Path, Sessions = rows, IsExpanded = search.Length > 0 || (old?.IsExpanded ?? true) });
+            var old = previous?.FirstOrDefault(g => (g.IsProjectless, Key(g.Path)) == key);
+            result.Add(new() { Name = group.Name, Path = group.Path, IsProjectless = group.IsProjectless, Sessions = rows, IsExpanded = search.Length > 0 || (old?.IsExpanded ?? true) });
         }
         return result.OrderByDescending(g => g.Sessions.FirstOrDefault()?.Info.SortTime ?? DateTimeOffset.MinValue).ThenBy(g => g.Name).ToArray();
     }

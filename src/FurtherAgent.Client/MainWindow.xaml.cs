@@ -915,7 +915,7 @@ public partial class MainWindow : Window
             {
                 await LoadWorkspacesAsync(connection);
                 if (remote != connection) return;
-                FillWorkspacePicker(SessionList.SelectedItem is WorkspaceGroup group ? group.Path : sessions.FirstOrDefault(s => s.Id == selectedId)?.Cwd);
+                FillWorkspacePicker(SessionList.SelectedItem is WorkspaceGroup group ? group.Path : sessions.FirstOrDefault(s => s.Id == selectedId)?.WorkspacePath);
                 Filter();
             }
             catch (Exception ex) { NewError.Text = ex.Message; }
@@ -936,7 +936,8 @@ public partial class MainWindow : Window
             if (remote != connection) return;
             StopChatImagePrefetch();
             createRequestId = null; SaveDraft(); current = null; promptSignature = null; selectedId = result.Id; selectionVersion++; Composer.Clear();
-            foreach (var group in workspaceGroups.Where(g => WorkspaceGroup.Key(g.Path) == WorkspaceGroup.Key(result.Cwd))) group.IsExpanded = true;
+            foreach (var group in workspaceGroups.Where(g => g.IsProjectless == result.IsProjectless &&
+                WorkspaceGroup.Key(g.Path) == WorkspaceGroup.Key(result.WorkspacePath))) group.IsExpanded = true;
             sessions = new[] { result }.Concat(sessions.Where(x => x.Id != result.Id)).ToArray(); SearchBox.Clear(); Filter();
             CloseOverlays(); ShowConversations(); StatusBar.Text = "新会话已创建，可以发送第一条消息。";
             try { Render(Json.Read<SessionView>(await SessionHistory.ReadAsync(connection.Peer, "attach", new { id = result.Id }))); }

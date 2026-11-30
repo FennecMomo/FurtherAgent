@@ -51,6 +51,30 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
 
     public async Task<IReadOnlyList<SessionInfo>> ListAsync(CancellationToken ct)
     {
+        IReadOnlyList<SessionInfo>? sessions = null;
+        if (Directory.Exists(home))
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(5));
+            try
+            {
+                await using var server = await CodexAppServer.OpenAsync(home, deadline.Token);
+                sessions = await CodexSessionCatalog.ReadNativeAsync(server, deadline.Token);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && ex is (IOException or UnauthorizedAccessException or
+                System.ComponentModel.Win32Exception or JsonException or InvalidOperationException or OperationCanceledException)) { }
+        }
+        sessions ??= await ReadStoredSessionsAsync(ct);
+        ct.ThrowIfCancellationRequested();
+
+        var projectless = CodexDesktopSidebar.ReadProjectlessIds(home);
+        return projectless.Count == 0 ? sessions : sessions.Select(session => projectless.Contains(session.Id)
+            ? session with { IsProjectless = true }
+            : session).ToArray();
+    }
+
+    private async Task<IReadOnlyList<SessionInfo>> ReadStoredSessionsAsync(CancellationToken ct)
+    {
         var file = Path.Combine(home, "session_index.jsonl");
         if (!File.Exists(file)) throw new IOException("没有找到 Codex 会话索引。请先在此 Windows 用户下打开 Codex 并创建会话。");
         var entries = new Dictionary<string, SessionInfo>();
@@ -66,7 +90,9 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
             }
             catch (System.Text.Json.JsonException) { /* Concurrent partial last line. */ }
         }
-        return CodexSessionCatalog.Enrich(home, entries.Values).OrderByDescending(x => x.SortTime).ThenBy(x => x.Id).Take(300).ToArray();
+        var internalIds = CodexDesktopSidebar.ReadInternalIds(home);
+        return CodexSessionCatalog.Enrich(home, entries.Values.Where(session => !internalIds.Contains(session.Id)))
+            .OrderByDescending(x => x.SortTime).ThenBy(x => x.Id).Take(300).ToArray();
     }
     private async Task ConnectAsync(CancellationToken ct)
     {

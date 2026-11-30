@@ -20,7 +20,8 @@ public partial class MainWindow
     }
     private void FillWorkspacePicker(string? selectedPath)
     {
-        var choices = workspaces.Concat(sessions.Where(s => !string.IsNullOrWhiteSpace(s.Cwd)).Select(s => new WorkspaceInfo("", WorkspaceGroup.FolderName(s.Cwd), s.Cwd)))
+        var choices = workspaces.Concat(sessions.Select(s => s.WorkspacePath).Where(path => !string.IsNullOrWhiteSpace(path))
+            .Select(path => new WorkspaceInfo("", WorkspaceGroup.FolderName(path), path)))
             .DistinctBy(w => WorkspaceGroup.Key(w.Path)).OrderBy(w => w.Name).ToArray();
         NewWorkspace.ItemsSource = choices;
         NewWorkspace.SelectedItem = choices.FirstOrDefault(w => WorkspaceGroup.Key(w.Path) == WorkspaceGroup.Key(selectedPath ?? "")) ?? choices.FirstOrDefault();
@@ -29,7 +30,7 @@ public partial class MainWindow
     {
         if (actionBusy || workspaceBusy || remote is null || agent?.CanWorkspaces != true) return;
         string path = (NewOverlay.IsVisible ? (NewWorkspace.SelectedItem as WorkspaceInfo)?.Path : null)
-            ?? (SessionList.SelectedItem as WorkspaceGroup)?.Path ?? sessions.FirstOrDefault(s => s.Id == selectedId)?.Cwd ?? "";
+            ?? (SessionList.SelectedItem as WorkspaceGroup)?.Path ?? sessions.FirstOrDefault(s => s.Id == selectedId)?.WorkspacePath ?? "";
         CloseOverlays(); WorkspaceOverlay.Visibility = Visibility.Visible; WorkspaceError.Text = ""; WorkspaceFolderName.Clear();
         workspaceRequestId = Guid.NewGuid().ToString("N");
         await BrowseWorkspaceAsync(path);

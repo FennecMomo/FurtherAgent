@@ -14,10 +14,10 @@ public sealed partial class MainPage
     private IReadOnlyList<DrawerRow> drawerRows = [];
     private IReadOnlyList<SessionInfo>? drawerCatalog;
     private (string? Connection, string? Selected, string Query) drawerSelection;
-    private readonly HashSet<string> collapsedWorkspaces = [];
+    private readonly HashSet<(string? Connection, string Path, bool IsProjectless)> collapsedWorkspaces = [];
 
     private abstract record DrawerRow;
-    private sealed record WorkspaceRow(string Key, string Path, string Title, bool Folded) : DrawerRow;
+    private sealed record WorkspaceRow((string? Connection, string Path, bool IsProjectless) Key, string Title, bool Folded) : DrawerRow;
     private sealed record ConversationRow(SessionInfo Session, bool Active) : DrawerRow;
     private sealed class DrawerTemplates(DataTemplate workspace, DataTemplate conversation) : DataTemplateSelector
     {
@@ -123,14 +123,17 @@ public sealed partial class MainPage
         drawerCatalog = session.Sessions;
         drawerSelection = selection;
         var nextRows = new List<DrawerRow>();
-        var groups = session.Sessions.Where(s => s.Title.Contains(query, StringComparison.OrdinalIgnoreCase) || s.Cwd.Contains(query, StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(s => s.SortTime).ThenBy(s => s.Id).GroupBy(s => s.Cwd);
+        var groups = session.Sessions.Where(s => s.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                s.WorkspacePath.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                s.IsProjectless && "无工作空间".Contains(query, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(s => s.SortTime).ThenBy(s => s.Id).GroupBy(s => (Path: s.WorkspacePath, s.IsProjectless));
         foreach (var group in groups)
         {
-            string key = (activeConnection ?? "") + "|" + group.Key;
+            var (path, isProjectless) = group.Key;
+            var key = (activeConnection, path, isProjectless);
             bool folded = query.Length == 0 && collapsedWorkspaces.Contains(key);
-            string name = string.IsNullOrEmpty(group.Key) ? "最近" : group.Key.Replace('\\', '/').TrimEnd('/').Split('/')[^1];
-            nextRows.Add(new WorkspaceRow(key, group.Key, name, folded));
+            string name = isProjectless ? "无工作空间" : string.IsNullOrEmpty(path) ? "最近" : path.Replace('\\', '/').TrimEnd('/').Split('/')[^1];
+            nextRows.Add(new WorkspaceRow(key, name, folded));
             if (folded) continue;
             foreach (var item in group)
                 nextRows.Add(new ConversationRow(item, item.Id == session.View?.Id));
@@ -160,8 +163,8 @@ public sealed partial class MainPage
             if (header.BindingContext is not WorkspaceRow row) return;
             header.Text = $"{(row.Folded ? "›" : "⌄")}   {row.Title}";
             SemanticProperties.SetDescription(header, $"{row.Title}，{(row.Folded ? "展开" : "折叠")}工作区");
-            SemanticProperties.SetHint(header, row.Path);
-            ToolTipProperties.SetText(header, row.Path);
+            SemanticProperties.SetHint(header, row.Key.Path);
+            ToolTipProperties.SetText(header, row.Key.Path);
         };
         return header;
     }

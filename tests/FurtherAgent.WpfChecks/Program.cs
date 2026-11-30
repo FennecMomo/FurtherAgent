@@ -14,6 +14,7 @@ static class Program
     [STAThread]
     static void Main(string[] args)
     {
+        if (args.Contains("--workspace-groups-checks")) { CheckWorkspaceGroups(); return; }
         if (args.Contains("--image-markdown-checks"))
         {
             var file = new RemoteFile("outbox/gate-flow-after-draining.png", "gate-flow-after-draining.png", 982314);
@@ -38,16 +39,7 @@ static class Program
         if (args.Length == 2 && args[0] == "--questions") { QuestionUiChecks.Run(args[1]); return; }
         if (args.Length == 2 && args[0] == "--settings") { SettingsUiChecks.Run(args[1]); return; }
         if (args.Length == 3 && args[0] == "--themes") { ThemePreview.Run(args[1], args[2]); return; }
-        var groupSessions = new[] { new SessionInfo("old", "old", "2026-10-10", @"C:\Projects\demo"), new SessionInfo("new", "new", "2026-10-12", "c:/projects/demo/"), new SessionInfo("other", "other", "2026-10-11", @"D:\Projects\demo") };
-        var groupWorkspaces = new[] { new WorkspaceInfo("empty", "空工作空间", @"E:\empty") };
-        var groups = WorkspaceGroup.Build(groupSessions, groupWorkspaces, "", "new");
-        Require(groups.Count == 3 && groups[0].Sessions.Count == 2 && groups[0].Sessions[0].Info.Id == "new", "workspace grouping normalizes Windows paths and sorts by latest session");
-        Require(groups.Count(g => g.Name.Equals("demo", StringComparison.OrdinalIgnoreCase)) == 2 && groups.Last().Sessions.Count == 0, "same names on different drives stay separate; empty workspaces stay visible");
-        groups[0].IsExpanded = false;
-        var refreshedGroups = WorkspaceGroup.Build(groupSessions, groupWorkspaces, "", "new", groups);
-        Require(!refreshedGroups[0].IsExpanded && refreshedGroups[0].Sessions[0].IsSelected, "refresh retains collapsed groups and selected conversation");
-        Require(WorkspaceGroup.Build(groupSessions, groupWorkspaces, @"D:\Projects", null).Single().Sessions.Single().Info.Id == "other", "workspace path search filters groups");
-        Require(WorkspaceGroup.Build(groupSessions, groupWorkspaces, "new", null, groups).Single() is { IsExpanded: true, Sessions.Count: 1 }, "title search expands matching group and excludes unrelated conversations");
+        CheckWorkspaceGroups();
         var view = new MarkdownView { Markdown = "# 标题\n**粗体** 和 `代码`\n> 引用\n- 列表\n```cs\nvar x = 1;\n```\n| A | B |\n|---|---|\n| 一 | 二 |\n[文档](https://example.com)\n<script>alert(1)</script>\n![图片](file:///secret)\n[危险](javascript:alert(1))" };
         var blocks = view.Document.Blocks.ToArray();
         Require(blocks.OfType<Table>().Single().RowGroups[0].Rows.Count == 2, "table rows rendered natively");
@@ -119,6 +111,53 @@ static class Program
         Console.WriteLine($"ALL {passed} WPF AND PERSISTENCE CHECKS PASSED (no windows opened)");
         if (args.Length == 2) Preview(args[0], args[1]);
     }
+    static void CheckWorkspaceGroups()
+    {
+        var groupSessions = new[]
+        {
+            new SessionInfo("old", "old", "2026-10-10", @"C:\Projects\demo"),
+            new SessionInfo("new", "new", "2026-10-12", "c:/projects/demo/"),
+            new SessionInfo("other", "other", "2026-10-11", @"D:\Projects\demo")
+        };
+        var groupWorkspaces = new[] { new WorkspaceInfo("empty", "空工作空间", @"E:\empty") };
+        var groups = WorkspaceGroup.Build(groupSessions, groupWorkspaces, "", "new");
+        Require(groups.Count == 3 && groups[0].Sessions.Count == 2 && groups[0].Sessions[0].Info.Id == "new",
+            "workspace grouping normalizes Windows paths and sorts by latest session");
+        Require(groups.Count(g => g.Name.Equals("demo", StringComparison.OrdinalIgnoreCase)) == 2 && groups.Last().Sessions.Count == 0,
+            "same names on different drives stay separate; empty workspaces stay visible");
+        groups[0].IsExpanded = false;
+        var refreshedGroups = WorkspaceGroup.Build(groupSessions, groupWorkspaces, "", "new", groups);
+        Require(!refreshedGroups[0].IsExpanded && refreshedGroups[0].Sessions[0].IsSelected,
+            "refresh retains collapsed groups and selected conversation");
+        Require(WorkspaceGroup.Build(groupSessions, groupWorkspaces, @"D:\Projects", null).Single().Sessions.Single().Info.Id == "other",
+            "workspace path search filters groups");
+        Require(WorkspaceGroup.Build(groupSessions, groupWorkspaces, "new", null, groups).Single() is { IsExpanded: true, Sessions.Count: 1 },
+            "title search expands matching group and excludes unrelated conversations");
+
+        var desktopSessions = new[]
+        {
+            new SessionInfo("projectless-a", "Login issue", "2026-11-27", @"D:\Scratch\wo-d", IsProjectless: true),
+            new SessionInfo("projectless-b", "Separate chat", "2026-11-25", @"C:\Projects\demo", IsProjectless: true),
+            new SessionInfo("unknown", "Legacy chat", "2026-11-26"),
+            groupSessions[0]
+        };
+        var desktopGroups = WorkspaceGroup.Build(desktopSessions, [], "", "projectless-a");
+        var projectless = desktopGroups[0];
+        Require(projectless is { Name: "无工作空间", Path: "", IsProjectless: true } &&
+            projectless.Sessions.Select(row => row.Info.Id).SequenceEqual(["projectless-a", "projectless-b"]) &&
+            projectless.Sessions[0] is { IsSelected: true, Info.Cwd: @"D:\Scratch\wo-d" },
+            "native projectless conversations share one bucket and preserve individual execution directories");
+        Require(desktopGroups[1] is { Name: "工作空间未知", IsProjectless: false } &&
+            desktopGroups[2].Sessions.Single().Info.Id == "old",
+            "unknown workspace and a real project with the same cwd stay separate");
+        projectless.IsExpanded = false;
+        Require(!WorkspaceGroup.Build(desktopSessions, [], "", null, desktopGroups)[0].IsExpanded &&
+            WorkspaceGroup.Build(desktopSessions, [], "", null, desktopGroups)[1].IsExpanded &&
+            WorkspaceGroup.Build(desktopSessions, [], "无工作空间", null, desktopGroups).Single() is { IsExpanded: true, Sessions.Count: 2 } &&
+            WorkspaceGroup.Build(desktopSessions, [], "wo-d", null).Count == 0,
+            "projectless group keeps its own collapse state and only its displayed group name matches workspace search");
+    }
+
     static void CheckLinkedFileReferences()
     {
         const string inline = "![截图](attachment:outbox%2Fplot.png)";

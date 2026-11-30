@@ -9,6 +9,15 @@ internal static class WorkspaceChecks
         Directory.CreateDirectory(root);
         try
         {
+            string projectless = Guid.NewGuid().ToString("D");
+            await File.WriteAllTextAsync(Path.Combine(root, ".codex-global-state.json"),
+                $$"""{"projectless-thread-ids":["{{projectless}}",null,17]}""");
+            check(CodexDesktopSidebar.ReadProjectlessIds(root).SetEquals([projectless]),
+                "legacy desktop settings preserve explicit projectless thread IDs");
+            var catalogRow = Json.Read<SessionInfo>(Json.Node(new SessionInfo(projectless, "No project", "", root, IsProjectless: true)));
+            check(catalogRow.IsProjectless && catalogRow.WorkspacePath.Length == 0 && catalogRow.Cwd == root,
+                "workspace membership crosses RPC independently of the working directory");
+
             var metadata = new Metadata();
             var service = new CodexWorkspaces(root, _ => Task.FromResult<ICodexMetadata>(metadata));
             var added = await service.AddAsync(Guid.NewGuid().ToString("N"), root, "中文 space", default);

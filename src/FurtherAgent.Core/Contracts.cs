@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 
 namespace FurtherAgent.Core;
 
@@ -25,10 +26,13 @@ public record WorkspaceInfo(string Id, string Name, string Path)
 }
 public record WorkspaceDirectory(string Name, string Path);
 public record WorkspaceDirectories(string Path, string? Parent, IReadOnlyList<WorkspaceDirectory> Directories);
-public record SessionInfo(string Id, string Title, string UpdatedAt, string Cwd = "")
+public record SessionInfo(string Id, string Title, string UpdatedAt, string Cwd = "",
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool IsProjectless = false)
 {
     public DateTimeOffset SortTime => ParseTime(UpdatedAt);
-    public string Workspace => string.IsNullOrWhiteSpace(Cwd) ? "工作区未知" : Cwd;
+    [JsonIgnore]
+    public string WorkspacePath => IsProjectless ? "" : Cwd;
+    public string Workspace => IsProjectless ? "无工作空间" : string.IsNullOrWhiteSpace(Cwd) ? "工作区未知" : Cwd;
     public static DateTimeOffset ParseTime(string text)
     {
         if (double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var n) && double.IsFinite(n))
