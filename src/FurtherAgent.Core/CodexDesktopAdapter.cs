@@ -42,6 +42,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     }
     public CodexDesktopAdapter(string? codexHome = null) => home = codexHome ??
         Environment.GetEnvironmentVariable("CODEX_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
+    internal string GeneratedImagesRoot => Path.Combine(home, "generated_images");
 
     public Task<IReadOnlyList<WorkspaceInfo>> WorkspacesAsync(CancellationToken ct) => new CodexWorkspaces(home).ListAsync(ct);
     public Task<WorkspaceDirectories> BrowseDirectoriesAsync(string path, CancellationToken ct) => Task.FromResult(CodexWorkspaces.Browse(path, ct));

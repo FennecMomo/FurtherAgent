@@ -244,7 +244,7 @@ public sealed class DeviceHost : IAsyncDisposable
             adapter.Changed += view => updates.Writer.TryWrite(view);
             adapter.Faulted += message => { Status?.Invoke(message); socket.Abort(); };
             string? attachedSession = null;
-            var chatImages = new ChatImageFiles();
+            var chatImages = new ChatImageFiles(agents.CodexGeneratedImagesRoot);
             TaskCompletionSource? attaching = null;
             peer.ResponseSent += method =>
             {

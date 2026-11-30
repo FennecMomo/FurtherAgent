@@ -483,7 +483,7 @@ public partial class MainWindow : Window
         if (view.Id != selectedId) return;
         if (!historyNavigation) view = History.Accept(view);
         current = view; UpdateHistoryActions(); ModelButton.Content = string.IsNullOrWhiteSpace(view.Model) ? "模型与模式" : (view.Mode == "plan" ? "Plan" : "Build") + " · " + view.Model;
-        var referencedFiles = ReferencedChatFiles(view);
+        var (referencedFiles, inlineImages) = ReferencedChatFiles(view);
         RenderOutputFiles(view, referencedFiles);
         ModelButton.ToolTip = "模型与模式 · " + (view.Model ?? "打开会话后设置，远端需支持此功能"); SessionTitle.Text = string.IsNullOrWhiteSpace(view.Title) ? SessionTitle.Text : view.Title;
         SessionMeta.Text = $"{view.Cwd}\n" + (view.StatusDetail ?? $"{(view.Status == "active" ? "执行中" : "等待指令")} · 桌面实时同步");
@@ -498,7 +498,7 @@ public partial class MainWindow : Window
             transcriptText = content; renderedOutputFilesFingerprint = outputFilesFingerprint; Messages.ItemsSource = OperationGroups.Group(view.Messages);
             if (!historyNavigation) { if (atBottom && !History.ReadingOlder) ChatScroll.ScrollToEnd(); else ChatScroll.ScrollToVerticalOffset(previous); }
         }
-        PrefetchChatImages(view, referencedFiles, transcriptChanged);
+        PrefetchChatImages(view, referencedFiles, inlineImages, transcriptChanged);
         EmptyTitle.Text = "新会话已就绪"; EmptyDescription.Text = "在下方输入第一条消息，开始这段对话。"; EmptyConnect.Visibility = Visibility.Collapsed;
         EmptyState.Visibility = view.Messages.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         SetSessionEnabled(!actionBusy && remote?.IsConnected == true);
@@ -523,11 +523,21 @@ public partial class MainWindow : Window
     private string renderedOutputFilesFingerprint = "";
     private readonly Dictionary<string, Task<System.Windows.Media.Imaging.BitmapSource>> thumbnailCache = [];
     private readonly SemaphoreSlim thumbnailSlots = new(2);
-    public FrameworkElement? CreateFileVisual(string reference)
+    public FrameworkElement? CreateFileVisual(string reference) => CreateFileVisual(new MarkdownView.Attachment(reference));
+
+    internal FrameworkElement? CreateFileVisual(MarkdownView.Attachment attachment)
     {
         if (current is null || remote is null) return null;
-        var file = RemoteFileReferences.Resolve(current.OutputFiles, reference);
-        return file is null ? null : CreateFileVisual(current.Id, file, fromChat: true);
+        var file = RemoteFileReferences.Resolve(current.OutputFiles, attachment.Reference);
+        if (file is null) return null;
+        string session = current.Id;
+        var connection = remote;
+        if (ChatFilePreview.RequiresClick(file) || !attachment.InlineImage && ChatFilePreview.IsSupported(file.Name))
+            return DesktopChatFilePreview.CreateButton(attachment, file, async () =>
+            {
+                if (remote == connection && current?.Id == session && !actionBusy) await PreviewRemoteFileAsync(session, file);
+            });
+        return CreateFileVisual(session, file, fromChat: true);
     }
     private FrameworkElement CreateFileVisual(string session, RemoteFile file, bool fromChat = false)
     {
@@ -601,14 +611,26 @@ public partial class MainWindow : Window
         }
         finally { thumbnailSlots.Release(); }
     }
-    private static HashSet<string> ReferencedChatFiles(SessionView view) =>
-        view.OutputFiles?.Any(f => ImageThumbnail.Supported(f.Name)) == true ? view.Messages.Select(ChatPresentation.Display)
-            .Where(m => ChatPresentation.Kind(m) is "user" or "assistant")
-            .SelectMany(m => MarkdownView.AttachmentReferences(m.Text.Length > 30000 ? m.Text[..30000] : m.Text))
-            .Select(r => RemoteFileReferences.Resolve(view.OutputFiles, r)?.Id).OfType<string>().ToHashSet(StringComparer.Ordinal) : [];
+    private static (HashSet<string> All, HashSet<string> InlineImages) ReferencedChatFiles(SessionView view)
+    {
+        HashSet<string> all = new(StringComparer.Ordinal), inlineImages = new(StringComparer.Ordinal);
+        if (view.OutputFiles?.Any(file => ImageThumbnail.Supported(file.Name)) != true) return (all, inlineImages);
+        var attachments = view.Messages.Select(ChatPresentation.Display)
+            .Where(message => ChatPresentation.Kind(message) is "user" or "assistant")
+            .SelectMany(message => MarkdownView.Attachments(message.Text.Length > 30000 ? message.Text[..30000] : message.Text));
+        foreach (var attachment in attachments)
+        {
+            if (RemoteFileReferences.Resolve(view.OutputFiles, attachment.Reference) is not { } file) continue;
+            all.Add(file.Id);
+            if (attachment.InlineImage && ImageThumbnail.Supported(file.Name) && !ChatFilePreview.RequiresClick(file))
+                inlineImages.Add(file.Id);
+        }
+        return (all, inlineImages);
+    }
 
     private static IEnumerable<RemoteFile> GalleryImages(IReadOnlyList<RemoteFile> files, HashSet<string> referenced) =>
-        files.Where(f => f.Id.StartsWith("outbox/", StringComparison.Ordinal) && ImageThumbnail.Supported(f.Name) && !referenced.Contains(f.Id));
+        files.Where(f => f.Id.StartsWith("outbox/", StringComparison.Ordinal) && ImageThumbnail.Supported(f.Name) &&
+            !ChatFilePreview.RequiresClick(f) && !referenced.Contains(f.Id));
 
     private void RenderOutputFiles(SessionView view, HashSet<string> referenced)
     {
@@ -636,9 +658,9 @@ public partial class MainWindow : Window
             var save = new Button { Content = "保存文件", Style = (Style)FindResource("Compact") };
             save.Click += async (_, _) => { if (current?.Id == view.Id && !actionBusy) await SaveRemoteFileAsync(view.Id, file); };
             row.Children.Add(save);
-            if (ImageThumbnail.Supported(file.Name))
+            if (ChatFilePreview.IsSupported(file.Name))
             {
-                var preview = new Button { Content = "查看图片", Style = (Style)FindResource("Compact") };
+                var preview = new Button { Content = ChatFilePreview.IsHtml(file.Name) ? "打开网页" : "查看图片", Style = (Style)FindResource("Compact") };
                 preview.Click += async (_, _) => { if (current?.Id == view.Id && !actionBusy) await PreviewRemoteFileAsync(view.Id, file); };
                 row.Children.Add(preview);
 
@@ -1111,24 +1133,35 @@ public partial class MainWindow : Window
     }
     private async Task PreviewRemoteFileAsync(string id, RemoteFile file)
     {
-        if (!new[] { ".png", ".jpg", ".jpeg", ".gif", ".bmp" }.Contains(Path.GetExtension(file.Name).ToLowerInvariant()))
-        { FilesStatus.Text = "此格式不支持图片预览，请下载后打开。"; return; }
-        if (file.Size > 10 * 1024 * 1024) { FilesStatus.Text = "图片预览限制为 10 MiB，请下载原文件。"; return; }
+        if (!ChatFilePreview.IsSupported(file.Name)) { FilesStatus.Text = "此格式不支持预览，请下载后打开。"; return; }
+        var connection = remote;
         string key = AttachmentKey(id, file);
+        bool Current() => remote == connection && current?.Id == id;
+        async Task ShowAsync(string path, CancellationToken ct = default)
+        {
+            if (!Current()) return;
+            if (DesktopChatFilePreview.UseExternalViewer(file))
+            {
+                DesktopChatFilePreview.OpenWithSystemViewer(path);
+                return;
+            }
+            var bitmap = await Task.Run(() => ReadPreviewBitmap(path, 1600), ct);
+            if (!Current()) return;
+            var picture = new Image { Source = bitmap, Stretch = System.Windows.Media.Stretch.Uniform };
+            new Window { Owner = this, Title = file.Name + " · 图片预览", Width = 800, Height = 600, Content = picture }.Show();
+        }
+
         try
         {
+            var path = DesktopChatFilePreview.CachedPath(file,
+                FindDownloadedAttachment(id, file, key) ?? await downloadedAttachments.FindOrWaitAsync(key));
+            if (!Current()) return;
+            if (path is not null) { await ShowAsync(path); return; }
             await TransferAsync(async (client, progress, ct) =>
             {
-                string path = FindDownloadedAttachment(id, file, key) ?? await downloadedAttachments.FindOrWaitAsync(key, ct)
-                    ?? downloadedAttachments.NewPath(file.Name);
-                if (!File.Exists(path))
-                {
-                    await client.DownloadAsync(id, file.Id, path, progress, ct);
-                    downloadedAttachments.Remember(key, path);
-                }
-                var bitmap = ReadPreviewBitmap(path, 1600);
-                var picture = new Image { Source = bitmap, Stretch = System.Windows.Media.Stretch.Uniform };
-                new Window { Owner = this, Title = file.Name + " · 图片预览", Width = 800, Height = 600, Content = picture }.Show();
+                var downloaded = await DesktopChatFilePreview.DownloadAsync(downloadedAttachments, key, client, id, file, progress, ct);
+                ct.ThrowIfCancellationRequested();
+                await ShowAsync(downloaded, ct);
             });
         }
         catch (Exception ex) { Error(ex); }

@@ -1,6 +1,5 @@
 using System.IO;
 using System.Windows;
-using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -26,28 +25,17 @@ internal sealed partial class MiniWindow
         return true;
     }
 
-    private FrameworkElement? CreateChatImageVisual(string reference)
+    private FrameworkElement? CreateChatImageVisual(MarkdownView.Attachment attachment)
     {
-        if (chatImages is null || RemoteFileReferences.Resolve(imageFiles, reference) is not { } file ||
-            !ImageThumbnail.Supported(file.Name)) return null;
+        if (chatImages is null || RemoteFileReferences.Resolve(imageFiles, attachment.Reference) is not { } file ||
+            !ChatFilePreview.IsSupported(file.Name)) return null;
 
-        var button = new Button
-        {
-            Content = new TextBlock { Text = "预览图片", TextDecorations = TextDecorations.Underline },
-            ToolTip = file.Name,
-            Margin = new Thickness(0),
-            Padding = new Thickness(1, 0, 1, 0),
-            Background = Brushes.Transparent,
-            BorderThickness = new Thickness(0),
-            Foreground = SystemColors.HotTrackBrush,
-            Cursor = Cursors.Hand
-        };
-        AutomationProperties.SetName(button, "预览图片 · " + file.Name);
-        button.Click += async (_, _) => await ShowChatImageAsync(file);
-        return button;
+        bool requireOriginal = !attachment.InlineImage || ChatFilePreview.RequiresClick(file);
+        return DesktopChatFilePreview.CreateButton(attachment, file, () => DesktopChatFilePreview.UseExternalViewer(file)
+            ? OpenChatFileAsync(file) : ShowChatImageAsync(file, requireOriginal));
     }
 
-    private async Task ShowChatImageAsync(RemoteFile file)
+    private async Task ShowChatImageAsync(RemoteFile file, bool requireOriginal)
     {
         if (closed) return;
         string key = DownloadedAttachments.Key(submissionKey.Device, sessionId, file);
@@ -70,7 +58,7 @@ internal sealed partial class MiniWindow
         try
         {
             preview.Show();
-            var bitmap = await LoadChatImageAsync(key, file, load.Token);
+            var bitmap = await LoadChatImageAsync(key, file, requireOriginal, load.Token);
             load.Token.ThrowIfCancellationRequested();
             preview.Content = new Image { Source = bitmap, Stretch = Stretch.Uniform };
         }
@@ -83,35 +71,49 @@ internal sealed partial class MiniWindow
         finally { preview.Closed -= Cancel; }
     }
 
-    private async Task<BitmapSource> LoadChatImageAsync(string key, RemoteFile file, CancellationToken ct)
+    private async Task OpenChatFileAsync(RemoteFile file)
+    {
+        if (closed) return;
+        var ct = lifetime.Token;
+        string key = DownloadedAttachments.Key(submissionKey.Device, sessionId, file);
+        try
+        {
+            string path = await FindChatPreviewAsync(key, file, ct)
+                ?? await DesktopChatFilePreview.DownloadAsync(chatImages!, key, ChatPreviewTransfer(), sessionId, file, ct: ct);
+            ct.ThrowIfCancellationRequested();
+            DesktopChatFilePreview.OpenWithSystemViewer(path);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex) { if (!closed) SetStatus("无法打开文件：" + ex.Message); }
+    }
+
+    private async Task<string?> FindChatPreviewAsync(string key, RemoteFile file, CancellationToken ct)
     {
         var cache = chatImages!;
-        string? path = null;
-        bool previewOriginal = file.Size is > 0 and <= DownloadedAttachments.MaxPrefetchedImageBytes;
-        if (previewOriginal)
-        {
-            path = await cache.FindOrWaitAsync(key, ct);
-            if (path is null && legacyImageScope is not null)
-                path = cache.Find(DownloadedAttachments.Key(legacyImageScope, sessionId, file));
-        }
+        string? path = DesktopChatFilePreview.CachedPath(file, await cache.FindOrWaitAsync(key, ct));
+        if (path is null && legacyImageScope is not null)
+            path = DesktopChatFilePreview.CachedPath(file, cache.Find(DownloadedAttachments.Key(legacyImageScope, sessionId, file)));
+        return path;
+    }
+
+    private FileTransferClient ChatPreviewTransfer()
+    {
+        var peer = SessionReady && agent?.CanFiles == true ? attachedPeer : null;
+        return new FileTransferClient(peer ?? throw new IOException("会话暂未连接，请连接后重试。"));
+    }
+
+    private async Task<BitmapSource> LoadChatImageAsync(string key, RemoteFile file, bool requireOriginal, CancellationToken ct)
+    {
+        string? path = await FindChatPreviewAsync(key, file, ct);
         if (path is null)
         {
-            var peer = SessionReady && agent?.CanFiles == true ? attachedPeer : null;
-            if (peer is null) throw new IOException("会话暂未连接，请连接后重试。");
-            var transfer = new FileTransferClient(peer);
-            if (previewOriginal && peer.IsDirectRoute)
-                path = await cache.PrefetchImageAsync(peer, key, sessionId, file, ct);
-            else if (previewOriginal)
-            {
-                path = cache.NewPath(file.Name);
-                await transfer.DownloadAsync(sessionId, file.Id, path, ct: ct);
-                cache.Remember(key, path);
-            }
-            if (path is null)
+            var transfer = ChatPreviewTransfer();
+            if (!requireOriginal && file.Size is <= 0 or > DownloadedAttachments.MaxPrefetchedImageBytes)
             {
                 if (!ImageThumbnail.CanRequest(agent)) throw new IOException("接入端暂未提供这张图片的预览。");
                 return MainWindow.ReadThumbnailBitmap(await transfer.ThumbnailAsync(sessionId, file.Id, ct));
             }
+            path = await DesktopChatFilePreview.DownloadAsync(chatImages!, key, transfer, sessionId, file, ct: ct);
         }
         return await Task.Run(() => MainWindow.ReadPreviewBitmap(path, 1200, 900), ct).ConfigureAwait(false);
     }

@@ -11,15 +11,19 @@ namespace FurtherAgent.Client;
 public sealed class MarkdownView : RichTextBox
 {
     private const string InlinePattern = @"(`[^`]+`|!?\[[^\]]*\]\([^\r\n)]+\)|MEDIA:[^\s]+|attachment:[^\s]+|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\*[^*]+\*|(?<!\w)_[^_]+_(?!\w))";
-    private static string? Reference(string token)
+    public readonly record struct Attachment(string Reference, string? Label = null, bool InlineImage = true);
+
+    private static Attachment? ReadAttachment(string token)
     {
         if (token.StartsWith('`')) return null;
-        if (token.StartsWith("MEDIA:", StringComparison.Ordinal)) return token[6..];
-        if (token.StartsWith("attachment:", StringComparison.Ordinal)) return token;
+        if (token.StartsWith("MEDIA:", StringComparison.Ordinal)) return new(token[6..]);
+        if (token.StartsWith("attachment:", StringComparison.Ordinal)) return new(token);
         int split = token.IndexOf("](", StringComparison.Ordinal);
-        return split >= 0 ? token[(split + 2)..^1] : null;
+        if (split < 0) return null;
+        bool image = token.StartsWith('!');
+        return new(token[(split + 2)..^1], token[(image ? 2 : 1)..split], image);
     }
-    public static IEnumerable<string> AttachmentReferences(string markdown)
+    public static IEnumerable<Attachment> Attachments(string markdown)
     {
         bool fenced = false;
         foreach (string line in markdown.Replace("\r", "").Split('\n'))
@@ -27,12 +31,12 @@ public sealed class MarkdownView : RichTextBox
             if (line.TrimStart().StartsWith("```")) { fenced = !fenced; continue; }
             if (fenced) continue;
             foreach (Match match in Regex.Matches(line, InlinePattern))
-                if (Reference(match.Value) is { } reference) yield return reference;
+                if (ReadAttachment(match.Value) is { } attachment) yield return attachment;
         }
     }
     static MarkdownView() => VisualTheme.IsCodexProperty.OverrideMetadata(typeof(MarkdownView),
         new FrameworkPropertyMetadata(false, FrameworkPropertyMetadataOptions.Inherits, (d, _) => ((MarkdownView)d).Refresh()));
-    public Func<string, FrameworkElement?>? AttachmentFactory { get; init; }
+    public Func<Attachment, FrameworkElement?>? AttachmentFactory { get; init; }
     internal bool LimitLength { get; init; } = true;
     public static readonly DependencyProperty MarkdownProperty = DependencyProperty.Register(nameof(Markdown), typeof(string), typeof(MarkdownView),
         new PropertyMetadata("", (d, _) => ((MarkdownView)d).Refresh()));
@@ -112,8 +116,7 @@ public sealed class MarkdownView : RichTextBox
         foreach (Match m in Regex.Matches(value, InlinePattern))
         {
             output.Add(new Run(value[offset..m.Index])); string token = m.Value;
-            string? reference = Reference(token);
-            var attachment = reference is null ? null : AttachmentFactory?.Invoke(reference);
+            var attachment = ReadAttachment(token) is { } reference ? AttachmentFactory?.Invoke(reference) : null;
             if (attachment is not null)
             {
                 // An inline preview can grow after the placeholder has already been measured.

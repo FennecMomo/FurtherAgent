@@ -1,5 +1,7 @@
 # FurtherAgent
 
+**0.18.1 / Android 0.14.7** Codex 回复里的本地图片、GIF 和 HTML 文件链接显示为文字预览按钮，点击后下载原文件。Windows 主窗口、Mini 和 Android 均可使用。[文件与图片交互](docs/File-Transfer.md)
+
 **0.18.0** 新增 Antigravity 桌面接入，通过原会话 ID 浏览和续发消息。[Antigravity 接入说明](docs/Antigravity-Desktop.md)
 
 **Windows 0.17.4** Mini 聊天中的图片显示为「预览图片」文字按钮，点开后在独立浮窗查看。[Mini 使用说明](docs/Compact-Desktop-Mode.md)

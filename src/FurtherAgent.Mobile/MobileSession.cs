@@ -337,6 +337,12 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
         await new FileTransferClient(Peer).DownloadAsync(View.Id, file.Id, destination, progress, ct);
     });
 
+    public Task DownloadPreviewAsync(RemoteFile file, string destination, IProgress<FileProgress> progress, CancellationToken ct = default) => Run(async () =>
+    {
+        if (View is null) throw new IOException("请先打开会话。");
+        await new FileTransferClient(Peer).DownloadPreviewAsync(View.Id, file, destination, progress, ct);
+    });
+
     public async Task<AgentSettings> GetSettingsAsync()
     {
         AgentSettings? settings = null;

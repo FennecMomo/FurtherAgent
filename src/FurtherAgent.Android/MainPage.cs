@@ -185,10 +185,16 @@ public sealed partial class MainPage : ContentPage
                 if (view is not null && index >= 0 && index < view.Messages.Count)
                 { await Clipboard.SetTextAsync(ChatPresentation.Display(view.Messages[index]).Text); status.Text = "已复制消息"; }
             }
-            else if (uri.Scheme == "attachment") await Act(async () =>
+            else if (uri.Scheme is "attachment" or "fa-preview") await Act(async () =>
             {
-                string name = Uri.UnescapeDataString(args.Url["attachment:".Length..]);
+                bool showPreview = uri.Scheme == "fa-preview";
+                string name = Uri.UnescapeDataString(args.Url[(uri.Scheme.Length + 1)..]);
                 var cachedFile = RemoteFileReferences.Resolve(session.View?.OutputFiles, name);
+                if (cachedFile is not null && (showPreview || ChatFilePreview.RequiresClick(cachedFile)))
+                {
+                    await DownloadOutputAsync(cachedFile, previewFile: true);
+                    return;
+                }
                 if (cachedFile is not null && await downloadedAttachments.FindOrWaitAsync(AttachmentKey(cachedFile)) is { } cachedImage)
                 {
                     await OpenDownloadedFileAsync(cachedImage);
@@ -202,7 +208,7 @@ public sealed partial class MainPage : ContentPage
                 var output = await session.ListOutputFilesAsync();
                 var file = RemoteFileReferences.Resolve(output, name)
                     ?? throw new IOException("附件尚未生成或已移除，请稍后重试。");
-                await DownloadOutputAsync(file);
+                await DownloadOutputAsync(file, showPreview);
             });
             else if (uri.Scheme is "https" or "http") await Browser.OpenAsync(uri, BrowserLaunchMode.External);
         }
@@ -573,12 +579,14 @@ public sealed partial class MainPage : ContentPage
             await DownloadOutputAsync(output[index]);
         });
     }
-    private async Task DownloadOutputAsync(RemoteFile file)
+    private async Task DownloadOutputAsync(RemoteFile file, bool previewFile = false)
     {
+        previewFile |= ChatFilePreview.RequiresClick(file);
         string key = AttachmentKey(file);
         if (await downloadedAttachments.FindOrWaitAsync(key) is { } existing)
         {
-            await OpenDownloadedFileAsync(existing);
+            if (previewFile) await OpenDownloadedPreviewAsync(existing);
+            else await OpenDownloadedFileAsync(existing);
             return;
         }
         string path = downloadedAttachments.NewPath(file.Name);
@@ -590,29 +598,44 @@ public sealed partial class MainPage : ContentPage
         var elapsed = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            await session.DownloadAsync(file, path, new Progress<FileProgress>(p =>
+            var progress = new Progress<FileProgress>(p =>
             {
                 if (downloadCancel != cancel) return;
                 double percent = p.Total == 0 ? 100 : p.Completed * 100d / p.Total;
                 downloadStatus = status.Text = $"下载 {percent:N1}% · {p.Completed / 1024d:N0}/{p.Total / 1024d:N0} KB · {p.Completed / 1024d / Math.Max(1, elapsed.Elapsed.TotalSeconds):N1} KB/s";
-            }), cancel.Token);
+            });
+            if (previewFile) await session.DownloadPreviewAsync(file, path, progress, cancel.Token);
+            else await session.DownloadAsync(file, path, progress, cancel.Token);
             downloadedAttachments.Remember(key, path);
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested)
         { status.Text = "下载已取消，未完成的文件已清理。"; return; }
         finally { downloadCancel = null; downloadStatus = null; refreshImagePreviews = true; QueueRender(); RefreshButtons(); }
         status.Text = "下载完成并已校验：" + name;
+        if (previewFile) { await OpenDownloadedPreviewAsync(path); return; }
         string choice = await DisplayActionSheetAsync("下载完成：" + name, "稍后", null, "打开文件", "保存或分享");
         if (choice == "打开文件") await OpenDownloadedFileAsync(path);
         else if (choice == "保存或分享") await Share.Default.RequestAsync(new ShareFileRequest { Title = "保存或分享文件", File = new ShareFile(path) });
     }
     private async Task OpenDownloadedFileAsync(string path)
     {
-        if (!await Launcher.Default.OpenAsync(new OpenFileRequest { File = new ReadOnlyFile(path) }))
+        var file = ChatFilePreview.IsHtml(path) ? new ReadOnlyFile(path, "text/html")
+            : ChatFilePreview.IsGif(path) ? new ReadOnlyFile(path, "image/gif") : new ReadOnlyFile(path);
+        bool opened;
+        try { opened = await Launcher.Default.OpenAsync(new OpenFileRequest { File = file }); }
+        catch (global::Android.Content.ActivityNotFoundException) { opened = false; }
+        if (!opened)
         {
             if (await DisplayAlertAsync("无法打开文件", "没有可打开此类型文件的应用，可以保存或分享到其他应用。", "保存或分享", "取消"))
                 await Share.Default.RequestAsync(new ShareFileRequest { Title = "保存或分享文件", File = new ShareFile(path) });
         }
+    }
+    private async Task OpenDownloadedPreviewAsync(string path)
+    {
+        if (ImageThumbnail.Supported(path) && await AttachmentPreviewPage.CanDisplayAsync(path))
+            await Navigation.PushAsync(new AttachmentPreviewPage(path, () => OpenDownloadedFileAsync(path)));
+        else
+            await OpenDownloadedFileAsync(path);
     }
     private IProgress<FileProgress> Progress(string action) => new Progress<FileProgress>(p => status.Text = $"{action} {p.Completed / 1024d:N0} / {p.Total / 1024d:N0} KB");
     private async Task SettingsAsync() => await Act(async () =>

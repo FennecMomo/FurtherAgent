@@ -59,7 +59,7 @@ internal sealed partial class MiniWindow : Window
         public bool IsUser { get; }
         public MarkdownView Body { get; }
 
-        public TranscriptRow(bool isUser, Func<string, FrameworkElement?> attachmentFactory)
+        public TranscriptRow(bool isUser, Func<MarkdownView.Attachment, FrameworkElement?> attachmentFactory)
         {
             IsUser = isUser;
             Body = new MarkdownView { LimitLength = false, IsTabStop = false, AttachmentFactory = attachmentFactory };
@@ -478,7 +478,7 @@ internal sealed partial class MiniWindow : Window
             var row = (TranscriptRow)context.Children[index++];
             string markdown = ChatPresentation.Display(message).Text;
             if (row.Body.Markdown != markdown) row.Body.Markdown = markdown;
-            else if (imagesChanged && MarkdownView.AttachmentReferences(markdown).Any()) row.Body.RefreshAttachmentVisuals();
+            else if (imagesChanged && MarkdownView.Attachments(markdown).Any()) row.Body.RefreshAttachmentVisuals();
         }
         if (index < context.Children.Count) context.Children.RemoveRange(index, context.Children.Count - index);
         ScrollToLatestAfterLayout();

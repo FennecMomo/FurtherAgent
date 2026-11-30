@@ -35,7 +35,8 @@ public sealed class DownloadedAttachments(string root)
     public async Task<string?> PrefetchImageAsync(RpcPeer? peer, string key, string session, RemoteFile file, CancellationToken ct = default)
     {
         if (Find(key) is { } existing) return existing;
-        if (peer?.IsDirectRoute != true || file.Size is <= 0 or > MaxPrefetchedImageBytes || !ImageThumbnail.Supported(file.Name))
+        if (peer?.IsDirectRoute != true || file.Size is <= 0 or > MaxPrefetchedImageBytes ||
+            !ImageThumbnail.Supported(file.Name) || ChatFilePreview.RequiresClick(file))
             return null;
         while (!peer.IsClosed && !ct.IsCancellationRequested)
         {

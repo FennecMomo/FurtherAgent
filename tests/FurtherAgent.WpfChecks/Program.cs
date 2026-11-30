@@ -17,12 +17,13 @@ static class Program
         if (args.Contains("--image-markdown-checks"))
         {
             var file = new RemoteFile("outbox/gate-flow-after-draining.png", "gate-flow-after-draining.png", 982314);
-            var image = new MarkdownView { AttachmentFactory = reference => RemoteFileReferences.Resolve([file], reference) is null ? null : new Image(),
+            var image = new MarkdownView { AttachmentFactory = attachment => RemoteFileReferences.Resolve([file], attachment.Reference) is null ? null : new Image(),
                 Markdown = "![合闸后逐步退水的实际画面](D:/Projects/PersonalWorks/ValleyTest/Validation/gate-flow-after-draining.png)" };
             Require(image.Document.Blocks.OfType<Paragraph>().SelectMany(p => p.Inlines).OfType<InlineUIContainer>().Count() == 1,
                 "ValleyTest actual image reference creates an inline WPF image");
             Require(!new TextRange(image.Document.ContentStart, image.Document.ContentEnd).Text.Contains("!["),
                 "Image Markdown punctuation is not rendered as filename text");
+            CheckLinkedFileReferences();
             CheckLoadedImageLayout();
             return;
         }
@@ -56,9 +57,9 @@ static class Program
         Require(text.Contains("alert(1)") && text.Contains("var x = 1;") && text.Contains("标题"), "code and untrusted HTML preserved as selectable text");
         Require(!blocks.OfType<BlockUIContainer>().Any(), "no remote image or embedded HTML controls");
         int thumbnails=0, originals=0;
-        var withImage = new MarkdownView { AttachmentFactory = reference =>
+        var withImage = new MarkdownView { AttachmentFactory = attachment =>
         {
-            if(reference!="attachment:plot.png") return null;
+            if(attachment.Reference!="attachment:plot.png") return null;
             thumbnails++; var imageButton=new Button { Content="compressed thumbnail" };
             imageButton.Click+=(_,_)=>originals++;
             return imageButton;
@@ -118,10 +119,28 @@ static class Program
         Console.WriteLine($"ALL {passed} WPF AND PERSISTENCE CHECKS PASSED (no windows opened)");
         if (args.Length == 2) Preview(args[0], args[1]);
     }
+    static void CheckLinkedFileReferences()
+    {
+        const string inline = "![截图](attachment:outbox%2Fplot.png)";
+        const string links = "[动图](attachment:preview%2Fanimation) [演示页](attachment:preview%2Freport)";
+        string markdown = inline + "\n" + links + "\n`" + links + "`\n```md\n" + links + "\n```";
+        var references = MarkdownView.Attachments(markdown).ToArray();
+        Require(references is [{ Label: "截图", InlineImage: true }, { Label: "动图", InlineImage: false }, { Label: "演示页", InlineImage: false }],
+            "Markdown separates rendered images from ordinary clickable file labels and skips code");
+
+        var rendered = new List<MarkdownView.Attachment>();
+        _ = new MarkdownView { AttachmentFactory = attachment =>
+        {
+            rendered.Add(attachment);
+            return new Button { Content = attachment.Label };
+        }, Markdown = markdown };
+        Require(rendered.SequenceEqual(references), "Markdown rendering passes the same typed attachment references as prefetch scanning");
+    }
+
     static void CheckLoadedImageLayout()
     {
         var previews = new Dictionary<string, Button>();
-        var view = new MarkdownView { AttachmentFactory = reference => previews[reference] = new Button { Content = "加载图片…" } };
+        var view = new MarkdownView { AttachmentFactory = attachment => previews[attachment.Reference] = new Button { Content = "加载图片…" } };
         VisualTheme.SetIsCodex(view, true);
         view.Markdown = "图片之前\n\n![第一张](attachment:first.png)\n\n![第二张](attachment:second.png)\n\n图片之后";
 

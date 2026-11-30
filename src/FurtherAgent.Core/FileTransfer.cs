@@ -141,8 +141,10 @@ public sealed class FileTransferStore : IDisposable
             return Json.Node(new RemoteFile("inbox/" + Path.GetFileName(upload.Target), upload.Name, upload.Size, upload.Hash));
         }
         string fileId = args["id"]!.ToString();
-        string file = (method is "files/thumbnail" or "files/stat" or "files/read") && fileId.StartsWith("image/", StringComparison.Ordinal)
-            ? ValidateReadableFile(chatImages?.Resolve(session, fileId) ?? throw new IOException("该图片不属于当前会话或已不可用。"))
+        bool projectedFile = ((method is "files/thumbnail" or "files/stat" or "files/read") && fileId.StartsWith(ChatImageFiles.Prefix, StringComparison.Ordinal)) ||
+            ((method is "files/stat" or "files/read") && fileId.StartsWith(ChatFilePreview.AttachmentPrefix, StringComparison.Ordinal));
+        string file = projectedFile
+            ? ValidateReadableFile(chatImages?.Resolve(session, fileId) ?? throw new IOException("该文件不属于当前会话或已不可用。"))
             : Resolve(session, fileId);
         if (method == "files/thumbnail")
         {
@@ -234,14 +236,18 @@ public sealed class FileTransferClient(RpcPeer peer)
     public Task<RemoteFile> DownloadAsync(string session, string id, string destination, IProgress<FileProgress>? progress = null, CancellationToken ct = default)
         => DownloadCoreAsync(session, id, destination, progress, null, ct);
 
+    public Task<RemoteFile> DownloadPreviewAsync(string session, RemoteFile expected, string destination,
+        IProgress<FileProgress>? progress = null, CancellationToken ct = default)
+        => DownloadCoreAsync(session, expected.Id, destination, progress, expected, ct);
+
     internal Task<RemoteFile> DownloadDirectImageAsync(string session, RemoteFile expected, string destination, CancellationToken ct)
-        => DownloadCoreAsync(session, expected.Id, destination, null, expected, ct);
+        => DownloadCoreAsync(session, expected.Id, destination, null, expected, ct, directOnly: true);
 
     private async Task<RemoteFile> DownloadCoreAsync(string session, string id, string destination, IProgress<FileProgress>? progress,
-        RemoteFile? expected, CancellationToken ct)
+        RemoteFile? expected, CancellationToken ct, bool directOnly = false)
     {
-        Task<JsonNode?> CallAsync(string method, object args) => expected is null
-            ? peer.CallAsync(method, args, ct) : peer.CallDirectAsync(method, args, ct);
+        Task<JsonNode?> CallAsync(string method, object args) => directOnly
+            ? peer.CallDirectAsync(method, args, ct) : peer.CallAsync(method, args, ct);
         string target = Path.GetFullPath(destination);
         if (File.Exists(target)) throw new IOException("目标文件已存在，请选择新名称。");
         var info = Json.Read<RemoteFile>(await CallAsync("files/stat", new { session, id }));
@@ -258,7 +264,7 @@ public sealed class FileTransferClient(RpcPeer peer)
             if (info.Id != id || info.Size != expected.Size ||
                 expected.Version.Length > 0 && version != expected.Version ||
                 expected.Sha256.Length > 0 && !string.Equals(info.Sha256, expected.Sha256, StringComparison.OrdinalIgnoreCase))
-                throw new IOException("聊天图片已变化，请等待更新后的会话记录。");
+                throw new IOException("聊天文件已变化，请等待更新后的会话记录。");
         }
         string part = target + "." + Guid.NewGuid().ToString("N") + ".part";
         try

@@ -33,6 +33,23 @@ internal static class PublicDirectChecks
                 var session = Json.Read<SessionView>(await client.Peer.CallAsync("attach", new { id = "test" }, ct));
                 check(session.Id == "test" && client.ConnectionKind == "服务器中继",
                     "a host without P2P capability continues serving sessions over the relay");
+
+                var files = new FileTransferClient(client.Peer);
+                var relayWorkspace = await files.ListAsync("test", ct);
+                const string html = "<!doctype html><h1>Preview report</h1>";
+                await File.WriteAllTextAsync(Path.Combine(relayWorkspace.Outbox, "report.html"), html, ct);
+                var report = (await files.ListAsync("test", ct)).Files.Single(file => file.Name == "report.html");
+                string localReport = Path.Combine(directory, "report.html");
+                await files.DownloadPreviewAsync("test", report, localReport, ct: ct);
+                check(await File.ReadAllTextAsync(localReport, ct) == html,
+                    "an explicit chat preview can download the original HTML over the relay");
+
+                string staleReport = Path.Combine(directory, "stale.html");
+                bool rejectedStaleReport = false;
+                try { await files.DownloadPreviewAsync("test", report with { Version = "stale-version" }, staleReport, ct: ct); }
+                catch (IOException) { rejectedStaleReport = true; }
+                check(rejectedStaleReport && !File.Exists(staleReport),
+                    "an explicit preview does not open a file that has changed since its conversation was read");
             }
 
             await using var host = new DeviceHost(registry, () => new TestAdapter(),

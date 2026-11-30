@@ -20,6 +20,7 @@ internal static class ImagePreviewChecks
         check(System.Text.RegularExpressions.Regex.Matches(html, "data-attachment='outbox/gate-flow-after-draining.png'").Count == 1, "Gallery does not duplicate the inline image");
         check(html.Contains("href='attachment:outbox%2Fgate-flow-after-draining.png'"), "Image opens the exact attachment ID");
         CheckProjectImage(check);
+        CheckLocalFileLinks(check);
     }
 
     private static void CheckProjectImage(Action<bool, string> check)
@@ -80,6 +81,73 @@ internal static class ImagePreviewChecks
             var chunk = store.HandleAsync("files/read", Json.Node(new { session = history.Id, id = regularAttachment.Id, offset = 0L, count = png.Length }), images, default).GetAwaiter().GetResult();
             check(stat.Version == regularAttachment.Version && Convert.FromBase64String(chunk["data"]!.GetValue<string>()).AsSpan().SequenceEqual(png),
                 "the registered history image uses the original file bytes and cache version");
+        }
+        finally { fixture.Delete(recursive: true); }
+    }
+
+    private static void CheckLocalFileLinks(Action<bool, string> check)
+    {
+        var fixture = Directory.CreateTempSubdirectory("furtheragent-chat-preview-");
+        try
+        {
+            string id = Guid.NewGuid().ToString("D");
+            string project = fixture.CreateSubdirectory("project").FullName;
+            var generated = fixture.CreateSubdirectory("generated_images");
+            string screenshot = Path.Combine(project, "screenshot (1).png");
+            string htmlPage = Path.Combine(project, "preview page.html");
+            string gif = Path.Combine(project, "sample.gif");
+            string generatedImage = Path.Combine(generated.CreateSubdirectory(id).FullName, "generated.png");
+            string otherImage = Path.Combine(generated.CreateSubdirectory(Guid.NewGuid().ToString("D")).FullName, "other.png");
+            byte[] png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=");
+            byte[] animation = Convert.FromBase64String("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7");
+            byte[] page = "<!doctype html><h1>Preview</h1>"u8.ToArray();
+            foreach (string path in new[] { screenshot, generatedImage, otherImage }) File.WriteAllBytes(path, png);
+            File.WriteAllBytes(gif, animation);
+            File.WriteAllBytes(htmlPage, page);
+
+            static string MarkdownPath(string path) => (OperatingSystem.IsWindows() ? "/" : "") + path.Replace('\\', '/');
+            string imageLink = $"[截图]({MarkdownPath(screenshot)})";
+            string htmlLink = $"[网页]({new Uri(htmlPage).AbsoluteUri})";
+            const string gifLink = "![动图](./sample.gif)";
+            string generatedLink = $"[生成图片]({MarkdownPath(generatedImage)})";
+            string otherLink = $"[其他会话图片]({MarkdownPath(otherImage)})";
+            const string externalLink = "[外部](https://example.org/screenshot.png)";
+            string inlineCode = $"`{imageLink}`";
+            string fencedCode = $"```markdown\n{htmlLink}\n```";
+            var snapshot = new SessionView(id, "", project, "idle", null,
+                [new("user", imageLink), new("assistant", string.Join("\n\n", imageLink, htmlLink, gifLink, generatedLink, otherLink,
+                    externalLink, inlineCode, fencedCode))], []);
+
+            var index = new ChatImageFiles(generated.FullName);
+            var projected = index.Project(snapshot);
+            var previews = projected.OutputFiles!.ToDictionary(file => file.Name, StringComparer.Ordinal);
+            string modified = projected.Messages[1].Text;
+            check(previews.Count == 4 && previews.Values.All(ChatFilePreview.RequiresClick) &&
+                modified.Contains($"[截图](attachment:{Uri.EscapeDataString(previews["screenshot (1).png"].Id)})", StringComparison.Ordinal) &&
+                modified.Contains($"[网页](attachment:{Uri.EscapeDataString(previews["preview page.html"].Id)})", StringComparison.Ordinal) &&
+                modified.Contains($"[动图](attachment:{Uri.EscapeDataString(previews["sample.gif"].Id)})", StringComparison.Ordinal) &&
+                !modified.Contains("![动图]", StringComparison.Ordinal),
+                "Codex Markdown file links register original images, GIFs and HTML for click-to-preview");
+            check(projected.Messages[0].Text == imageLink && modified.Contains(inlineCode, StringComparison.Ordinal) &&
+                modified.Contains(fencedCode, StringComparison.Ordinal) && modified.Contains(otherLink, StringComparison.Ordinal) &&
+                modified.Contains(externalLink, StringComparison.Ordinal) && index.Resolve(id, previews["generated.png"].Id) == generatedImage,
+                "only assistant links inside the actual workspace or active Codex generated image directory are projected");
+            check(RemoteFileReferences.Resolve(projected.OutputFiles, "attachment:" + Uri.EscapeDataString(previews["sample.gif"].Id)) == previews["sample.gif"] &&
+                RemoteFileReferences.Resolve(projected.OutputFiles, "./sample.gif") is null,
+                "projected links resolve by their exact attachment IDs, not by basename");
+
+            var inlineImages = new List<RemoteFile>();
+            string transcript = Transcript.Render(projected, inlineImages: inlineImages);
+            check(previews.Values.All(file => transcript.Contains($"href='fa-preview:{Uri.EscapeDataString(file.Id)}'", StringComparison.Ordinal)) &&
+                inlineImages.Count == 0 && !transcript.Contains("data-attachment=", StringComparison.Ordinal),
+                "Android renders local file links as preview buttons without requesting thumbnails or originals");
+
+            using var store = new FileTransferStore(Path.Combine(fixture.FullName, "files"));
+            var html = previews["preview page.html"];
+            var stat = Json.Read<RemoteFile>(store.HandleAsync("files/stat", Json.Node(new { session = id, id = html.Id }), index, default).GetAwaiter().GetResult());
+            var chunk = store.HandleAsync("files/read", Json.Node(new { session = id, id = html.Id, offset = 0L, count = page.Length }), index, default).GetAwaiter().GetResult();
+            check(stat.Version == html.Version && Convert.FromBase64String(chunk["data"]!.GetValue<string>()).AsSpan().SequenceEqual(page),
+                "the new preview attachment IDs serve the original linked file with a cache version");
         }
         finally { fixture.Delete(recursive: true); }
     }

@@ -12,6 +12,7 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
     private readonly SemaphoreSlim catalogGate = new(1, 1);
     private bool disposed;
     private event Action<SessionCompletion>? Completed;
+    internal string? CodexGeneratedImagesRoot => (catalog.Value as CodexDesktopAdapter)?.GeneratedImagesRoot;
     public async Task<IAgentAdapter> ConnectAsync(CancellationToken ct)
     {
         await Catalog(async a => { await Probe(a, ct); return true; }, ct);

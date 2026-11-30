@@ -21,7 +21,7 @@ public partial class MainWindow
         requestedChatImages.Clear();
     }
 
-    private void PrefetchChatImages(SessionView view, HashSet<string> referencedFiles, bool transcriptChanged)
+    private void PrefetchChatImages(SessionView view, HashSet<string> referencedFiles, HashSet<string> inlineImages, bool transcriptChanged)
     {
         var peer = remote is { IsConnected: true } connection ? connection.Peer : null;
         if (peer?.IsDirectRoute != true || agent?.CanFiles != true)
@@ -40,7 +40,7 @@ public partial class MainWindow
         else if (!transcriptChanged) return;
 
         if (view.OutputFiles is not { Count: > 0 } files) return;
-        var images = files.Where(file => referencedFiles.Contains(file.Id) && ImageThumbnail.Supported(file.Name))
+        var images = files.Where(file => inlineImages.Contains(file.Id))
             .Concat(GalleryImages(files, referencedFiles).Take(24))
             .Where(file => file.Size is > 0 and <= DownloadedAttachments.MaxPrefetchedImageBytes)
             .Select(file => (Key: AttachmentKey(view.Id, file), File: file))
