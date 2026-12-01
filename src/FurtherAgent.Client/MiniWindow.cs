@@ -77,7 +77,7 @@ internal sealed partial class MiniWindow : Window
     }
 
     public bool IsSending => sending;
-    public bool HasUnsentDraft => !string.IsNullOrWhiteSpace(composer.Text);
+    public bool HasUnsentDraft => !string.IsNullOrWhiteSpace(composer.Text) || preparingImages || pastedImages.Count > 0;
     public int ShortcutSlot { get; }
     private bool SessionReady => attached && remote?.IsConnected == true && ReferenceEquals(attachedPeer, remote.Peer);
     private static bool BallModifiersHeld => Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Alt);
@@ -136,7 +136,7 @@ internal sealed partial class MiniWindow : Window
         surface.RowDefinitions.Add(new() { Height = new GridLength(24) });
         surface.RowDefinitions.Add(contextRow);
         surface.RowDefinitions.Add(new() { Height = new GridLength(5) });
-        surface.RowDefinitions.Add(new() { Height = new GridLength(64), MinHeight = 56 });
+        surface.RowDefinitions.Add(composerRow);
         root.Children.Add(surface);
 
         var header = new DockPanel { Background = Brushes.Transparent, LastChildFill = true };
@@ -191,10 +191,11 @@ internal sealed partial class MiniWindow : Window
         Grid.SetRow(splitter, 2); surface.Children.Add(splitter);
         var input = new Grid(); input.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); input.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         composer.Text = readDraft(); composer.TextChanged += (_, _) => { if (!settingDraft) writeDraft(composer.Text); };
-        composer.PreviewKeyDown += (_, e) => { if (e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.Control && send.IsEnabled) { e.Handled = true; _ = SendAsync(); } };
+        composer.PreviewKeyDown += (_, e) => { if (e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.Control && send.IsEnabled) { e.Handled = true; StartSending(); } };
         input.Children.Add(composer);
-        send.Click += (_, _) => _ = SendAsync();
+        send.Click += (_, _) => StartSending();
         Grid.SetColumn(send, 1); input.Children.Add(send);
+        InitializePastedImages(input);
         Grid.SetRow(input, 3); surface.Children.Add(input);
 
         ball = new Border { Visibility = Visibility.Collapsed, Background = Brushes.LightGray, CornerRadius = new CornerRadius(22), Width = 44, Height = 44,
@@ -229,7 +230,7 @@ internal sealed partial class MiniWindow : Window
             ball.ReleaseMouseCapture();
             if (expand) ToggleContext();
         };
-        surface.SizeChanged += (_, _) => { if (!collapsed) contextRow.MaxHeight = Math.Max(40, surface.ActualHeight - 96); };
+        surface.SizeChanged += (_, _) => UpdateContextHeight();
         positionTimer.Tick += (_, _) => { positionTimer.Stop(); SavePosition(); };
         LocationChanged += (_, _) => { if (!closed) { positionTimer.Stop(); positionTimer.Start(); } };
         SizeChanged += (_, _) => { if (!closed && !collapsed) { positionTimer.Stop(); positionTimer.Start(); } };
@@ -237,9 +238,14 @@ internal sealed partial class MiniWindow : Window
         {
             submissionRecovery.Changed -= OnSubmissionStateChanged;
             closed = true; positionTimer.Stop(); SavePosition(); lifetime.Cancel();
-            try { if (recoveryTask is not null) await recoveryTask; }
+            try
+            {
+                await Task.WhenAll(pastePreparation, sendingTask);
+                if (recoveryTask is not null) await recoveryTask;
+            }
             finally
             {
+                ClearPastedImages();
                 try { if (heartbeat is not null) await heartbeat.DisposeAsync(); }
                 finally
                 {
@@ -454,7 +460,8 @@ internal sealed partial class MiniWindow : Window
         bool queued = view?.CanSteer == false;
         bool ready = SessionReady && !sending;
         composer.IsEnabled = ready && view?.CanSend == true;
-        send.IsEnabled = ready && (uncertain || view?.CanSend == true);
+        send.IsEnabled = ready && !preparingImages && (uncertain || view?.CanSend == true);
+        imageStrip.IsEnabled = !sending;
         send.Content = uncertain ? "核对" : queued ? "排队" : "↑";
         send.FontSize = uncertain || queued ? 11 : 20;
         AutomationProperties.SetName(send, uncertain ? "核对上次发送" : queued ? "排队发送消息" : "发送消息");
@@ -511,31 +518,45 @@ internal sealed partial class MiniWindow : Window
     private async Task SendAsync()
     {
         var connection = remote;
-        if (sending || connection is null || !SessionReady) return;
+        if (sending || preparingImages || connection is null || !SessionReady) return;
         if (submissionRecovery.PromptIfUncertain(this, submissionKey) || view?.CanSend != true) return;
         string text = composer.Text;
-        if (string.IsNullOrWhiteSpace(text)) return;
-        sending = true; send.IsEnabled = false; composer.IsEnabled = false;
+        if (string.IsNullOrWhiteSpace(text) && pastedImages.Count == 0) return;
+        if (pastedImages.Count > 0 && agent?.CanFiles != true) { SetStatus("远端暂不支持发送图片。"); return; }
+        var peer = connection.Peer;
+        CancellationToken ct = lifetime.Token;
+        sending = true; RefreshSendAction();
         UpdateRunStatus();
         try
         {
-            var peer = connection.Peer;
-            Task submission = agent?.CanFiles == true
-                ? new FileTransferClient(peer).SendAsync(sessionId, text, [], responseTimeout: TimeSpan.FromMinutes(3))
-                : peer.CallAsync("send", new { text, delivery = "auto" }, responseTimeout: TimeSpan.FromMinutes(3));
-            if (await Task.WhenAny(submission, Task.Delay(TimeSpan.FromSeconds(12))) != submission)
+            Task submission;
+            if (agent?.CanFiles == true)
+            {
+                var files = new FileTransferClient(peer);
+                var ids = await UploadPastedImagesAsync(files, ct);
+                if (!SessionReady || attachedPeer != peer) throw new IOException("会话连接已更新，请重新发送。");
+                submission = files.SendAsync(sessionId, text, ids, ct, TimeSpan.FromMinutes(3));
+            }
+            else submission = peer.CallAsync("send", new { text, delivery = "auto" }, ct, TimeSpan.FromMinutes(3));
+            if (await Task.WhenAny(submission, Task.Delay(TimeSpan.FromSeconds(12), ct)) != submission && !closed)
                 SetStatus("远端确认较慢，仍在等待原请求；请勿重复发送。");
             await submission;
             if (composer.Text == text) { SetDraft(""); writeDraft(""); }
-            SetStatus(view?.CanSteer == false ? "消息已进入远端队列。" : "消息已由远端接收，结果以会话状态为准。");
+            ClearPastedImages();
+            if (!closed) SetStatus(view?.CanSteer == false ? "消息已进入远端队列。" : "消息已由远端接收，结果以会话状态为准。");
         }
         catch (SubmissionUncertainException ex)
         {
             submissionRecovery.MarkUncertain(submissionKey);
-            SetStatus(ex.Message);
+            if (!closed) SetStatus(ex.Message);
         }
-        catch (Exception ex) { SetStatus("发送失败：" + ex.Message); }
-        finally { sending = false; RefreshSendAction(); UpdateRunStatus(); }
+        catch (OperationCanceledException) when (closed) { }
+        catch (Exception ex) { if (!closed) SetStatus("发送失败：" + ex.Message); }
+        finally
+        {
+            sending = false;
+            if (!closed) { RefreshSendAction(); UpdateRunStatus(); }
+        }
     }
 
     private void UpdateRunStatus()

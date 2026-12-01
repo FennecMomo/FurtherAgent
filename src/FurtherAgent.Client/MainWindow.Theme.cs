@@ -48,7 +48,10 @@ public partial class MainWindow
     private void Maximize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
     private void WindowClose_Click(object sender, RoutedEventArgs e) => Close();
     private void Cut_Click(object sender, RoutedEventArgs e) => Composer.Cut();
-    private void Paste_Click(object sender, RoutedEventArgs e) => Composer.Paste();
+    private void Paste_Click(object sender, RoutedEventArgs e)
+    {
+        if (!DesktopAttachmentPaste.TryClipboard(TryAttachData, Error)) Composer.Paste();
+    }
     private void About_Click(object sender, RoutedEventArgs e) => MessageBox.Show(this,
         $"FurtherAgent {typeof(App).Assembly.GetName().Version?.ToString(3)}\n\n当前为 Codex 风格。可在设置 → 界面风格切换为原始风格。\n\nCtrl + Enter 发送 · 关闭窗口收到托盘。", "关于 FurtherAgent", MessageBoxButton.OK, MessageBoxImage.Information);
 }

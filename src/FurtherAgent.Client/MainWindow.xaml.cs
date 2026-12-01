@@ -1121,12 +1121,8 @@ public partial class MainWindow : Window
     }
     private async void PasteImage_Click(object sender, RoutedEventArgs e)
     {
-        try
-        {
-            if (Clipboard.GetDataObject() is not { } data || !TryAttachData(data)) StatusBar.Text = "剪贴板中没有图片或文件。";
-            await attachmentPreparation;
-        }
-        catch (Exception ex) { Error(ex); }
+        if (DesktopAttachmentPaste.TryClipboard(TryAttachData, Error)) await attachmentPreparation;
+        else StatusBar.Text = "剪贴板中没有图片或文件。";
     }
     private async void PreviewImage_Click(object sender, RoutedEventArgs e)
     {

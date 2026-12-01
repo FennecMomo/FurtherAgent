@@ -1,7 +1,6 @@
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using FurtherAgent.Core;
@@ -19,16 +18,10 @@ public partial class MainWindow
         ConversationPage.AllowDrop = true;
         ConversationPage.PreviewDragOver += Attachments_DragOver;
         ConversationPage.PreviewDrop += Attachments_Drop;
-        Composer.PreviewKeyDown += (_, e) =>
-        {
-            if (e.Key != Key.V || Keyboard.Modifiers != ModifierKeys.Control) return;
-            try { if (Clipboard.GetDataObject() is { } data && TryAttachData(data)) e.Handled = true; }
-            catch (Exception ex) { e.Handled = true; Error(ex); }
-        };
-        DataObject.AddPastingHandler(Composer, (_, e) => { if (TryAttachData(e.DataObject)) e.CancelCommand(); });
+        DesktopAttachmentPaste.Bind(Composer, TryAttachData, Error);
     }
 
-    private static bool HasAttachmentData(IDataObject data) => data.GetDataPresent(DataFormats.FileDrop) || data.GetDataPresent(DataFormats.Bitmap, true);
+    private static bool HasAttachmentData(IDataObject data) => data.GetDataPresent(DataFormats.FileDrop) || DesktopAttachmentPaste.HasBitmap(data);
 
     private void Attachments_DragOver(object sender, DragEventArgs e)
     {
@@ -56,14 +49,7 @@ public partial class MainWindow
                 var paths = data.GetData(DataFormats.FileDrop) as string[] ?? [];
                 attachmentPreparation = AttachPathsAsync(paths.ToArray());
             }
-            else if (data.GetData(DataFormats.Bitmap, true) is BitmapSource bitmap)
-            {
-                if (bitmap.PixelWidth <= 0 || bitmap.PixelHeight <= 0 || (long)bitmap.PixelWidth * bitmap.PixelHeight > 40000000)
-                    throw new IOException("图片超过 4000 万像素，请先缩小。");
-                var snapshot = bitmap.CloneCurrentValue(); snapshot.Freeze();
-                attachmentPreparation = AttachBitmapAsync(snapshot);
-            }
-            else throw new IOException("图片格式无法读取，请保存图片后拖入。");
+            else attachmentPreparation = AttachBitmapAsync(DesktopAttachmentPaste.ReadBitmap(data));
         }
         catch (Exception ex) { Error(ex); }
         return true;
@@ -73,16 +59,12 @@ public partial class MainWindow
     {
         if (attachedFiles.Count >= 20) { StatusBar.Text = "每条消息最多 20 个附件。"; return; }
         var connection = remote; string session = current!.Id;
-        string path = Path.Combine(Path.GetTempPath(), "FurtherAgent-image-" + Guid.NewGuid().ToString("N") + ".png");
+        string path = DesktopAttachmentPaste.NewPngPath();
         preparingAttachment = true;
         SessionList.IsEnabled = NewButton.IsEnabled = false; SetSessionEnabled(false);
         try
         {
-            await Task.Run(() =>
-            {
-                var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
-                using var output = File.Create(path); encoder.Save(output);
-            });
+            await DesktopAttachmentPaste.WritePngAsync(bitmap, path);
             preparingAttachment = false;
             if (remote == connection && current?.Id == session) await AttachPathsAsync([path]);
         }
@@ -92,7 +74,8 @@ public partial class MainWindow
             preparingAttachment = false;
             SessionList.IsEnabled = NewButton.IsEnabled = true;
             SetSessionEnabled(!actionBusy && remote?.IsConnected == true);
-            if (File.Exists(path)) File.Delete(path);
+            try { File.Delete(path); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
     }
 

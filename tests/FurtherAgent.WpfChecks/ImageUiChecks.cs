@@ -45,6 +45,8 @@ internal static class ImageUiChecks
         start.ArgumentList.Add("--urls"); start.ArgumentList.Add(url);
         using var server = Process.Start(start)!; server.BeginOutputReadLine(); server.BeginErrorReadLine();
         MainWindow? window = null;
+        Window? mini = null;
+        Task? miniRecovery = null;
         object? Invoke(string method, params object[] values) => typeof(MainWindow).GetMethod(method, Private | BindingFlags.DeclaredOnly)!.Invoke(window, values);
         void Set(string field, object? value) => typeof(MainWindow).GetField(field, Private)!.SetValue(window, value);
         T Field<T>(string field) => (T)typeof(MainWindow).GetField(field, Private)!.GetValue(window)!;
@@ -146,10 +148,81 @@ internal static class ImageUiChecks
             Invoke("Send_Click", Find<Button>("SendButton"), new RoutedEventArgs(Button.ClickEvent));
             await Eventually(() => Task.FromResult(adapter.Sent.Count == 1 && attachments.Count == 0));
             Check(adapter.Sent.Single().Contains("查看这些附件") && Find<WrapPanel>("AttachmentPreviews").Children.Count == 0, "explicit send submits the staged batch and clears its previews only after acknowledgement");
+
+            var png = new DataObject();
+            byte[] clipboardPixels = [0x20, 0x40, 0x60, 0x80];
+            var translucent = BitmapSource.Create(1, 1, 96, 96, PixelFormats.Bgra32, null, clipboardPixels, 4);
+            var pngEncoder = new PngBitmapEncoder();
+            pngEncoder.Frames.Add(BitmapFrame.Create(translucent));
+            using var clipboardPng = new MemoryStream();
+            pngEncoder.Save(clipboardPng);
+            png.SetData("PNG", clipboardPng);
+            var mainPaste = new DataObjectPastingEventArgs(png, false, "PNG");
+            Find<TextBox>("Composer").RaiseEvent(mainPaste);
+            Check(mainPaste.CommandCancelled, "main composer handles the routed PNG-only paste event");
+            await Field<Task>("attachmentPreparation");
+            Check(attachments.Count == 1 && Find<TextBox>("Composer").Text == "",
+                "main stages PNG with no text required (" + Find<TextBlock>("StatusBar").Text + ")");
+            Invoke("Send_Click", Find<Button>("SendButton"), new RoutedEventArgs(Button.ClickEvent));
+            await Eventually(() => Task.FromResult(adapter.Sent.Count == 2 && attachments.Count == 0));
+            Check(adapter.Sent[1].StartsWith("\n\n", StringComparison.Ordinal), "main sends an image-only message through the real attachment RPC");
+
+            const string miniSession = "mini-images";
+            var miniType = typeof(MainWindow).Assembly.GetType("FurtherAgent.Client.MiniWindow")!;
+            var miniView = new SessionView(miniSession, "Mini images", "fixture", "idle", null, [], []);
+            mini = (Window)Activator.CreateInstance(miniType, url, host.Lease.Code, miniSession, miniView.Title, miniView,
+                Path.Combine(fixture, "mini.json"), (Func<string>)(() => ""), (Action<string>)(_ => { }), (Action)(() => { }),
+                1, 0, remote, registry)!;
+            T MiniField<T>(string name) => (T)miniType.GetField(name, Private)!.GetValue(mini)!;
+            object? InvokeMini(string method, params object[] values) => miniType.GetMethod(method, Private)!.Invoke(mini, values);
+            bool HasMiniDraft() => (bool)miniType.GetProperty("HasUnsentDraft")!.GetValue(mini)!;
+            miniRecovery = (Task)miniType.GetMethod("StartAsync")!.Invoke(mini, null)!;
+            await Eventually(() => Task.FromResult(MiniField<Button>("send").IsEnabled));
+            Check(MiniField<RemoteSessionConnection>("remote").IsSharedConnection, "Mini uses its independent session channel on the shared connection");
+            Check(!(bool)InvokeMini("TryPasteImageData", new DataObject(DataFormats.UnicodeText, "普通文本"))!, "Mini leaves ordinary text paste to the composer");
+            var miniPaste = new DataObjectPastingEventArgs(png, false, "PNG");
+            MiniField<TextBox>("composer").RaiseEvent(miniPaste);
+            Check(miniPaste.CommandCancelled, "Mini composer handles the routed PNG-only paste event");
+            await MiniField<Task>("pastePreparation");
+            Check(HasMiniDraft() && MiniField<StackPanel>("imageStrip").Children.Count == 1 &&
+                store.List(miniSession).Files.Count == 0 && adapter.Sent.Count == 2,
+                "Mini keeps the pasted image as a visible local draft until Send");
+
+            adapter.RejectNextSend = true;
+            await (Task)InvokeMini("SendAsync")!;
+            var miniFiles = store.List(miniSession);
+            var delivered = miniFiles.Files.Single();
+            Check(HasMiniDraft() && adapter.Sent.Count == 2 && delivered.Id.StartsWith("inbox/", StringComparison.Ordinal),
+                "Mini upload targets its own session and keeps the image after a rejected send");
+            string deliveredPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(miniFiles.Outbox)!, delivered.Id));
+            using (var file = File.OpenRead(deliveredPath))
+            {
+                var decoded = BitmapFrame.Create(file, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+                BitmapSource restored = decoded.Format == PixelFormats.Bgra32 ? decoded : new FormatConvertedBitmap(decoded, PixelFormats.Bgra32, null, 0);
+                var actual = new byte[4];
+                restored.CopyPixels(actual, 4, 0);
+                Check(actual.SequenceEqual(clipboardPixels), "the host receives the clipboard PNG pixel and alpha unchanged");
+            }
+            await (Task)InvokeMini("SendAsync")!;
+            Check(!HasMiniDraft() && MiniField<StackPanel>("imageStrip").Children.Count == 0 &&
+                store.List(miniSession).Files.Single().Id == delivered.Id && adapter.Sent.Count == 3 &&
+                adapter.Sent[2].StartsWith("\n\n", StringComparison.Ordinal) && adapter.Sent[2].Contains(Json.Node(deliveredPath).ToJsonString()),
+                "Mini retries the image-only message without uploading twice and clears it after acknowledgement");
+
+            var copiedFile = new DataObject(DataFormats.FileDrop, new[] { localImage });
+            Check((bool)InvokeMini("TryPasteImageData", copiedFile)!, "Mini accepts a copied local image file");
+            await MiniField<Task>("pastePreparation");
+            MiniField<TextBox>("composer").Text = "看看这张图";
+            await (Task)InvokeMini("SendAsync")!;
+            Check(adapter.Sent.Count == 4 && adapter.Sent[3].StartsWith("看看这张图", StringComparison.Ordinal) &&
+                store.List(miniSession).Files.Any(file => file.Name == "拖拽图片.png") && !HasMiniDraft(),
+                "Mini sends a copied image with message text and clears the acknowledged draft");
             Console.WriteLine($"ALL {passed} IMAGE UI CHECKS PASSED (isolated relay, no windows opened)");
         }
         finally
         {
+            if (mini is not null) mini.Close();
+            if (miniRecovery is not null) await miniRecovery.WaitAsync(TimeSpan.FromSeconds(5));
             if (window is not null) { Invoke("DisposeTray"); Field<DispatcherTimer>("snapshotTimer").Stop(); }
             if (!server.HasExited) { server.Kill(true); await server.WaitForExitAsync(); }
             // This generated fixture is the only directory removed by the check.
@@ -169,12 +242,18 @@ internal static class ImageUiChecks
     private sealed class ImageAdapter : IAgentAdapter
     {
         public List<string> Sent { get; } = [];
+        public bool RejectNextSend { get; set; }
         public AgentInfo Info => new("hermes", "image fixture", true, "isolated", CanFiles: true, CanThumbnails: true);
         public event Action<SessionView>? Changed { add { } remove { } }
         public event Action<string>? Faulted { add { } remove { } }
         public Task<IReadOnlyList<SessionInfo>> ListAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<SessionInfo>>([new("images", "图片收发验证", "")]);
         public Task<SessionView> AttachAsync(string id, CancellationToken ct) => Task.FromResult(new SessionView(id, "图片收发验证", "isolated fixture", "idle", null, [new("assistant", "生成完成：远端 图片.png。")], []));
-        public Task SendAsync(string text, CancellationToken ct) { Sent.Add(text); return Task.CompletedTask; }
+        public Task SendAsync(string text, CancellationToken ct)
+        {
+            if (RejectNextSend) { RejectNextSend = false; throw new IOException("fixture rejects the message before accepting it"); }
+            Sent.Add(text);
+            return Task.CompletedTask;
+        }
         public Task InterruptAsync(CancellationToken ct) => Task.CompletedTask;
         public Task RespondAsync(string id, string decision, System.Text.Json.Nodes.JsonNode? response, CancellationToken ct) => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
