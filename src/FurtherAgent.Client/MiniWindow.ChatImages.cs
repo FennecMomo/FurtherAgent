@@ -2,7 +2,6 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
-using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using FurtherAgent.Core;
 
@@ -60,7 +59,7 @@ internal sealed partial class MiniWindow
             preview.Show();
             var bitmap = await LoadChatImageAsync(key, file, requireOriginal, load.Token);
             load.Token.ThrowIfCancellationRequested();
-            preview.Content = new Image { Source = bitmap, Stretch = Stretch.Uniform };
+            preview.Content = new ImagePreviewView(bitmap);
         }
         catch (OperationCanceledException) when (load.IsCancellationRequested) { }
         catch (Exception ex)
@@ -115,6 +114,6 @@ internal sealed partial class MiniWindow
             }
             path = await DesktopChatFilePreview.DownloadAsync(chatImages!, key, transfer, sessionId, file, ct: ct);
         }
-        return await Task.Run(() => MainWindow.ReadPreviewBitmap(path, 1200, 900), ct).ConfigureAwait(false);
+        return await Task.Run(() => MainWindow.ReadPreviewBitmap(path), ct).ConfigureAwait(false);
     }
 }

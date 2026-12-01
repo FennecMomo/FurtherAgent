@@ -58,7 +58,7 @@ public partial class MainWindow
         { /* The normal preview and explicit download remain available. */ }
     }
 
-    internal static BitmapSource ReadPreviewBitmap(string path, int width, int height = int.MaxValue)
+    internal static BitmapSource ReadPreviewBitmap(string path, int width = int.MaxValue, int height = int.MaxValue)
     {
         using var input = File.OpenRead(path);
         var decoder = BitmapDecoder.Create(input, BitmapCreateOptions.DelayCreation, BitmapCacheOption.OnDemand);
@@ -69,7 +69,7 @@ public partial class MainWindow
         input.Position = 0;
         var bitmap = new BitmapImage();
         bitmap.BeginInit(); bitmap.CacheOption = BitmapCacheOption.OnLoad;
-        bitmap.DecodePixelWidth = Math.Max(1, (int)(frame.PixelWidth * scale));
+        if (scale < 1) bitmap.DecodePixelWidth = Math.Max(1, (int)(frame.PixelWidth * scale));
         bitmap.StreamSource = input; bitmap.EndInit(); bitmap.Freeze();
         return bitmap;
     }

@@ -13,6 +13,8 @@ using FurtherAgent.Core;
 
 internal static class CompactUiChecks
 {
+    private const int PreviewWidth = 1800, PreviewHeight = 1200;
+
     internal static void Run(string output)
     {
         var app = new App(); app.InitializeComponent();
@@ -37,7 +39,9 @@ internal static class CompactUiChecks
         var imageFixture = Directory.CreateTempSubdirectory("fa-mini-preview-");
         string imagePath = Path.Combine(imageFixture.FullName, "preview.png");
         var imageEncoder = new PngBitmapEncoder();
-        imageEncoder.Frames.Add(BitmapFrame.Create(BitmapSource.Create(2, 2, 96, 96, PixelFormats.Gray8, null, new byte[] { 0, 255, 255, 0 }, 2)));
+        var imagePixels = new byte[PreviewWidth * PreviewHeight];
+        new Random(12).NextBytes(imagePixels);
+        imageEncoder.Frames.Add(BitmapFrame.Create(BitmapSource.Create(PreviewWidth, PreviewHeight, 96, 96, PixelFormats.Gray8, null, imagePixels, PreviewWidth)));
         using (var imageFile = File.Create(imagePath)) imageEncoder.Save(imageFile);
         var preview = new RemoteFile("outbox/preview.png", "preview.png", new FileInfo(imagePath).Length);
         var imageCache = new DownloadedAttachments(imageFixture.FullName);
@@ -215,17 +219,48 @@ internal static class CompactUiChecks
             check(preview.Owner == owner && preview.IsVisible && !owner.IsVisible,
                 "clicking the text opens a separate modeless preview window");
             var deadline = DateTime.UtcNow.AddSeconds(3);
-            while (preview.Content is not Image && DateTime.UtcNow < deadline)
+            var viewType = typeof(MainWindow).Assembly.GetType("FurtherAgent.Client.ImagePreviewView")!;
+            while (!viewType.IsInstanceOfType(preview.Content) && DateTime.UtcNow < deadline)
             {
                 app.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
                 Thread.Sleep(10);
             }
-            check(preview.Content is Image { Source: BitmapSource { PixelWidth: 2, PixelHeight: 2 } },
-                "the preview displays the existing attachment cache without a session connection");
+            check(viewType.IsInstanceOfType(preview.Content) &&
+                viewType.GetProperty("Source")!.GetValue(preview.Content) is BitmapSource { PixelWidth: PreviewWidth, PixelHeight: PreviewHeight },
+                "the floating preview uses original cached pixels without a session connection");
+            preview.UpdateLayout();
+            CheckPreviewZoom((FrameworkElement)preview.Content, check);
             preview.Close();
             check(previews.Count == 0, "the preview closes independently of the Mini window");
         }
         finally { app.Resources.Remove(typeof(Window)); }
+    }
+
+    private static void CheckPreviewZoom(FrameworkElement view, Action<bool, string> check)
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var type = view.GetType();
+        Rect Bounds() => (Rect)type.GetProperty("ImageBounds", flags)!.GetValue(view)!;
+        var zoom = type.GetMethod("ZoomAt", flags)!;
+        var pointer = new Point(view.ActualWidth * .6, view.ActualHeight * .55);
+        var fit = Bounds();
+        check(fit.Width > 0 && fit.Right <= view.ActualWidth + .01 && fit.Bottom <= view.ActualHeight + .01,
+            "the original image initially fits inside the floating window");
+        zoom.Invoke(view, [pointer, 480]);
+        var enlarged = Bounds();
+        check(enlarged.Width > view.ActualWidth && enlarged.Height > view.ActualHeight &&
+            Math.Abs((pointer.X - fit.X) / fit.Width - (pointer.X - enlarged.X) / enlarged.Width) < .0001 &&
+            Math.Abs((pointer.Y - fit.Y) / fit.Height - (pointer.Y - enlarged.Y) / enlarged.Height) < .0001,
+            "zoom keeps the image detail under the pointer at the same window position");
+        type.GetMethod("Place", flags)!.Invoke(view, [new Point(9999, -9999)]);
+        var moved = Bounds();
+        check(Math.Abs(moved.Left) < .01 && Math.Abs(moved.Bottom - view.ActualHeight) < .01,
+            "panning stops at image edges without leaving an empty viewport");
+        zoom.Invoke(view, [pointer, -960]);
+        check(Bounds() == fit, "zooming out restores the centered fit size");
+        var wheel = new MouseWheelEventArgs(Mouse.PrimaryDevice, Environment.TickCount, 120) { RoutedEvent = Mouse.MouseWheelEvent };
+        view.RaiseEvent(wheel);
+        check(wheel.Handled && Bounds().Width > fit.Width, "the preview window handles a routed mouse wheel event directly");
     }
 
     private static IEnumerable<MarkdownView> TranscriptMessages(StackPanel context) =>

@@ -1143,10 +1143,9 @@ public partial class MainWindow : Window
                 DesktopChatFilePreview.OpenWithSystemViewer(path);
                 return;
             }
-            var bitmap = await Task.Run(() => ReadPreviewBitmap(path, 1600), ct);
+            var bitmap = await Task.Run(() => ReadPreviewBitmap(path), ct);
             if (!Current()) return;
-            var picture = new Image { Source = bitmap, Stretch = System.Windows.Media.Stretch.Uniform };
-            new Window { Owner = this, Title = file.Name + " · 图片预览", Width = 800, Height = 600, Content = picture }.Show();
+            new Window { Owner = this, Title = file.Name + " · 图片预览", Width = 800, Height = 600, Content = new ImagePreviewView(bitmap) }.Show();
         }
 
         try
