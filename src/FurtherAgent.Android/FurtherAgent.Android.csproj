@@ -7,9 +7,9 @@
     <SingleProject>true</SingleProject>
     <ApplicationTitle>FurtherAgent</ApplicationTitle>
     <ApplicationId>top.fennecmomo.furtheragent</ApplicationId>
-    <ApplicationDisplayVersion>0.14.8</ApplicationDisplayVersion>
-    <Version>0.14.8</Version>
-    <ApplicationVersion>1408</ApplicationVersion>
+    <ApplicationDisplayVersion>0.14.9</ApplicationDisplayVersion>
+    <Version>0.14.9</Version>
+    <ApplicationVersion>1409</ApplicationVersion>
     <SupportedOSPlatformVersion>26.0</SupportedOSPlatformVersion>
     <AndroidPackageFormats>apk</AndroidPackageFormats>
     <PublishTrimmed>false</PublishTrimmed>

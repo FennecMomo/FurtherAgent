@@ -908,6 +908,7 @@ public partial class MainWindow : Window
         NewHint.Text = agent?.CanCreate == true ? (agent.CanWorkspaces ? "在所选远端工作空间创建空会话，打开后再发送第一条消息。" : "创建空会话，打开后再发送第一条消息。") : "此版本远端不支持新建，请升级接入端。";
         CreateButton.IsEnabled = NewTitle.IsEnabled = agent?.CanCreate == true;
         NewWorkspacePanel.Visibility = agent?.CanWorkspaces == true ? Visibility.Visible : Visibility.Collapsed;
+        NewAddWorkspaceButton.Visibility = agent?.WorkspaceReadOnly == true ? Visibility.Collapsed : Visibility.Visible;
         createRequestId = Guid.NewGuid().ToString("N"); NewWorkspace.IsEnabled = true;
         if (agent?.CanWorkspaces == true)
         {
@@ -927,7 +928,7 @@ public partial class MainWindow : Window
     {
         if (remote is null || actionBusy || string.IsNullOrWhiteSpace(NewTitle.Text)) return;
         string cwd = agent?.CanWorkspaces == true ? (NewWorkspace.SelectedItem as WorkspaceInfo)?.Path ?? "" : "";
-        if (agent?.CanWorkspaces == true && cwd.Length == 0) { NewError.Text = "请先选择或添加远端工作空间。"; return; }
+        if (agent is { CanWorkspaces: true, WorkspaceReadOnly: false } && cwd.Length == 0) { NewError.Text = "请先选择或添加远端工作空间。"; return; }
         var connection = remote; CreateButton.IsEnabled = false; NewError.Text = "";
         NewTitle.IsEnabled = NewWorkspace.IsEnabled = false;
         actionBusy = true; SessionList.IsEnabled = false; SetSessionEnabled(false);

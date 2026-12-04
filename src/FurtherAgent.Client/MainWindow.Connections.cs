@@ -265,7 +265,7 @@ public partial class MainWindow
         Composer.Text = selectedId is null ? "" : drafts.GetValueOrDefault(selectedId, "");
         RenderAttachments();
         SearchBox.Text = device.Search; Filter();
-        WorkspaceButton.Visibility = agent?.CanWorkspaces == true ? Visibility.Visible : Visibility.Collapsed;
+        WorkspaceButton.Visibility = agent is { CanWorkspaces: true, WorkspaceReadOnly: false } ? Visibility.Visible : Visibility.Collapsed;
         AgentPicker.Items.Clear(); AgentPicker.Items.Add(agent?.Name ?? "Agent"); AgentPicker.SelectedIndex = 0;
         DisconnectButton.IsEnabled = true; RefreshButton.IsEnabled = remote.IsConnected;
         SetSessionEnabled(false); RemoteStatus.Text = "当前设备 · " + device.Name + " · " + device.Remote.ConnectionKind;

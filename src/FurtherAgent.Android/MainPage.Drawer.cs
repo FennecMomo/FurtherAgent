@@ -13,6 +13,7 @@ public sealed partial class MainPage
     private Button drawerDevice = null!;
     private IReadOnlyList<DrawerRow> drawerRows = [];
     private IReadOnlyList<SessionInfo>? drawerCatalog;
+    private IReadOnlyList<WorkspaceInfo>? drawerWorkspaces;
     private (string? Connection, string? Selected, string Query) drawerSelection;
     private readonly HashSet<(string? Connection, string Path, bool IsProjectless)> collapsedWorkspaces = [];
 
@@ -119,23 +120,30 @@ public sealed partial class MainPage
             Ui.TextTheme(emptyLabel);
             drawerItems.EmptyView = emptyLabel;
         }
-        if (ReferenceEquals(drawerCatalog, session.Sessions) && selection == drawerSelection) return;
+        if (ReferenceEquals(drawerCatalog, session.Sessions) && ReferenceEquals(drawerWorkspaces, session.Workspaces) && selection == drawerSelection) return;
         drawerCatalog = session.Sessions;
+        drawerWorkspaces = session.Workspaces;
         drawerSelection = selection;
         var nextRows = new List<DrawerRow>();
-        var groups = session.Sessions.Where(s => s.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                s.WorkspacePath.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                s.IsProjectless && "无工作空间".Contains(query, StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(s => s.SortTime).ThenBy(s => s.Id).GroupBy(s => (Path: s.WorkspacePath, s.IsProjectless));
-        foreach (var group in groups)
+        var groups = session.Sessions.OrderByDescending(s => s.SortTime).ThenBy(s => s.Id)
+            .ToLookup(s => (Path: s.WorkspacePath, s.IsProjectless));
+        var workspaces = session.Workspaces.DistinctBy(w => w.Path).ToDictionary(w => w.Path);
+        var groupKeys = groups.Select(g => g.Key).Union(workspaces.Keys.Select(path => (Path: path, IsProjectless: false)));
+        foreach (var (path, isProjectless) in groupKeys)
         {
-            var (path, isProjectless) = group.Key;
+            string name = isProjectless ? "无工作空间" : workspaces.GetValueOrDefault(path)?.Name ??
+                (path.Length == 0 ? "最近" : path.Replace('\\', '/').TrimEnd('/').Split('/')[^1]);
+            var rows = groups[(path, isProjectless)];
+            if (!name.Contains(query, StringComparison.OrdinalIgnoreCase) && !path.Contains(query, StringComparison.OrdinalIgnoreCase))
+                rows = rows.Where(s => s.Title.Contains(query, StringComparison.OrdinalIgnoreCase));
+            var visibleRows = rows.ToArray();
+            if (visibleRows.Length == 0 && (!workspaces.ContainsKey(path) ||
+                !name.Contains(query, StringComparison.OrdinalIgnoreCase) && !path.Contains(query, StringComparison.OrdinalIgnoreCase))) continue;
             var key = (activeConnection, path, isProjectless);
             bool folded = query.Length == 0 && collapsedWorkspaces.Contains(key);
-            string name = isProjectless ? "无工作空间" : string.IsNullOrEmpty(path) ? "最近" : path.Replace('\\', '/').TrimEnd('/').Split('/')[^1];
             nextRows.Add(new WorkspaceRow(key, name, folded));
             if (folded) continue;
-            foreach (var item in group)
+            foreach (var item in visibleRows)
                 nextRows.Add(new ConversationRow(item, item.Id == session.View?.Id));
         }
         if (!drawerRows.SequenceEqual(nextRows)) drawerItems.ItemsSource = drawerRows = nextRows;
@@ -216,8 +224,24 @@ public sealed partial class MainPage
     private async Task NewConversationAsync()
     {
         if (!session.Connected) { CloseDrawer(); await OpenConnectionAsync(); return; }
-        if (session.Agent?.CanCreate != true || session.Busy || interactionBusy) return;
-        await Act(async () => { SaveDraft(); await session.CreateAsync(); OnChanged(); CloseDrawer(); });
+        if (session.Agent is not { CanCreate: true } agent || session.Busy || interactionBusy) return;
+        await Act(async () =>
+        {
+            string cwd = "";
+            if (agent.CanWorkspaces)
+            {
+                await session.RefreshWorkspacesAsync();
+                var choices = session.Workspaces.Prepend(new WorkspaceInfo("", "默认项目", "")).ToArray();
+                var labels = choices.Select((workspace, index) => $"{index + 1}. {workspace.DisplayName}").ToArray();
+                int selected = Array.IndexOf(labels, await DisplayActionSheetAsync("选择新会话的工作空间", "取消", null, labels));
+                if (selected < 0) return;
+                cwd = choices[selected].Path;
+            }
+            SaveDraft();
+            await session.CreateAsync(cwd);
+            OnChanged();
+            CloseDrawer();
+        });
     }
     private async Task MoreAsync()
     {

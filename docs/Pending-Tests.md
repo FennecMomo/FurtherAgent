@@ -1,3 +1,8 @@
+## 2026-12-04 Antigravity 工作空间 0.18.6 / Android 0.14.9
+
+- 本机 Antigravity 2.36 的原生会话列表已确认返回 `metadata.projectId`，且该字段能对应 Antigravity 的项目配置。接入端专项检查覆盖项目列表、带编码盘符的目录、现有会话归属及选定项目新建。
+- 待实机验证：升级 Sidecar 和客户端后，Windows 和 Android 打开 Antigravity 会话列表，确认本地项目名称及空工作空间，再分别从指定工作空间创建空会话，并在 Antigravity 桌面确认归属。
+
 ## 2026-12-01 Windows 图片预览滚轮缩放 0.18.5
 
 - Windows Release 构建通过。WPF 离屏检查覆盖 Mini 从缓存加载 1800×1200 原图、滚轮输入、鼠标位置缩放、拖动的边界限制、缩回适应窗口，以及浮窗独立关闭。原有 Markdown 图片排版检查通过。

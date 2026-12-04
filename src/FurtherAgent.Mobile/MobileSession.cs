@@ -72,6 +72,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     public AgentInfo? Agent { get; private set; }
     public SessionView? View { get; private set; }
     public IReadOnlyList<SessionInfo> Sessions { get; private set; } = [];
+    public IReadOnlyList<WorkspaceInfo> Workspaces { get; private set; } = [];
     public string Status { get; private set; } = "尚未连接";
     public string DeviceName => remote?.Device?.Name ?? "远程设备";
     public bool Connected => remote?.IsConnected == true;
@@ -103,7 +104,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     public Task ConnectAsync(string url, string code, string? profileServer = null) => Run(async () =>
     {
         await CloseConnectionAsync();
-        selected = null; View = null; Settings = null; Agent = null; Sessions = []; pendingCreate = null;
+        selected = null; View = null; Settings = null; Agent = null; Sessions = []; Workspaces = []; pendingCreate = null;
         latest = null; readingOlder = false;
         cacheScope = (profileServer ?? url).TrimEnd('/').ToLowerInvariant() + "\n" + code.Replace("-", "").Trim().ToUpperInvariant();
         if (string.IsNullOrWhiteSpace(code)) throw new ArgumentException("请输入远端显示的授权码。");
@@ -148,6 +149,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
             Agent = Json.Read<AgentInfo[]>(await Peer.CallAsync("agents", null)).FirstOrDefault(a => a.Available)
                 ?? throw new IOException("远端尚无可用 Agent。");
             Sessions = Sorted(await Peer.CallAsync("sessions", null));
+            await RefreshWorkspaceListAsync();
             heartbeat = new(client, owner); heartbeat.Start();
             Status = "已连接 · " + owner.ConnectionKind + " · " + Agent.Name;
         }
@@ -168,6 +170,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
             SessionView? view = id is null ? null : Json.Read<SessionView>(await SessionHistory.ReadAsync(owner.Peer, "attach", new { id }));
             if (remote != owner || revision != generation) return;
             Agent = agent; Sessions = sessions; if (view is not null) Accept(view, true); Status = "已恢复连接 · " + owner.ConnectionKind + " · 未重发任何操作";
+            await RefreshWorkspaceListAsync();
             await RefreshFilesCoreAsync();
         }
         catch (Exception ex) { if (remote == owner) Status = "恢复读取失败：" + ex.Message; }
@@ -177,6 +180,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     public Task RefreshAsync() => Run(async () =>
     {
         Sessions = Sorted(await Peer.CallAsync("sessions", null));
+        await RefreshWorkspaceListAsync();
         if (selected is { } id) Accept(Json.Read<SessionView>(await SessionHistory.ReadAsync(Peer, "attach", new { id })), true);
         await RefreshFilesCoreAsync();
     });
@@ -223,11 +227,23 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
         finally { selecting = null; selectingUpdate = null; }
     });
 
-    public Task CreateAsync() => Run(async () =>
+    public Task RefreshWorkspacesAsync() => Run(() => RefreshWorkspaceListAsync(required: true));
+
+    private async Task RefreshWorkspaceListAsync(bool required = false)
+    {
+        try
+        {
+            Workspaces = Agent?.CanWorkspaces == true
+                ? Json.Read<WorkspaceInfo[]>(await Peer.CallAsync("workspaces/list", null)) : [];
+        }
+        catch (IOException) when (!required) { /* A workspace lookup must not prevent opening the session list. */ }
+    }
+
+    public Task CreateAsync(string cwd = "") => Run(async () =>
     {
         if (Agent?.CanCreate != true) throw new NotSupportedException("此 Agent 请先在电脑端新建会话。");
         pendingCreate ??= Guid.NewGuid().ToString("N");
-        var created = Json.Read<SessionInfo>(await Peer.CallAsync("create", new { id = pendingCreate, title = "手机新会话" }));
+        var created = Json.Read<SessionInfo>(await Peer.CallAsync("create", new { id = pendingCreate, title = "手机新会话", cwd }));
         pendingCreate = null;
         var view = Json.Read<SessionView>(await SessionHistory.ReadAsync(Peer, "attach", new { id = created.Id }));
         ++generation; selected = created.Id; Accept(view, true);
@@ -376,7 +392,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
 
     public Task DisconnectAsync() => Run(async () =>
     {
-        await CloseConnectionAsync(); View = null; latest = null; readingOlder = false; selected = null; Settings = null; Sessions = []; Agent = null; Status = "已断开 · 远端任务不受影响";
+        await CloseConnectionAsync(); View = null; latest = null; readingOlder = false; selected = null; Settings = null; Sessions = []; Workspaces = []; Agent = null; Status = "已断开 · 远端任务不受影响";
     });
     private async Task CloseConnectionAsync()
     {

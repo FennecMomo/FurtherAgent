@@ -12,7 +12,10 @@ internal static class AntigravityChecks
 
     internal static async Task Run(Action<bool, string> check)
     {
-        string dataRoot = Directory.CreateTempSubdirectory("fa-antigravity-").FullName;
+        string root = Directory.CreateTempSubdirectory("fa-antigravity-").FullName;
+        string dataRoot = Path.Combine(root, "antigravity");
+        string workspacePath = Path.Combine(root, "演示目录");
+        string projects = Directory.CreateDirectory(Path.Combine(root, "config", "projects")).FullName;
         var logDirectory = Directory.CreateDirectory(Path.Combine(dataRoot, "brain", OriginalId, ".system_generated", "logs"));
         string transcript = Path.Combine(logDirectory.FullName, "transcript.jsonl");
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -20,6 +23,13 @@ internal static class AntigravityChecks
 
         try
         {
+            string folderUri = new Uri(workspacePath).AbsoluteUri;
+            if (OperatingSystem.IsWindows()) folderUri = folderUri.Replace(":/", "%3A/").Replace("file%3A/", "file:/");
+            await File.WriteAllTextAsync(Path.Combine(projects, "selected-project.json"), Json.Node(new
+            {
+                id = "selected-project", name = "演示项目",
+                projectResources = new { resources = new[] { new { gitFolder = new { folderUri } } } }
+            }).ToJsonString(), ct);
             await File.WriteAllLinesAsync(transcript, new[]
             {
                 Line("USER_INPUT", "<USER_REQUEST>\n先前的问题\n</USER_REQUEST>unrelated runtime data"),
@@ -44,11 +54,20 @@ internal static class AntigravityChecks
             check(desktop.Cursors.SequenceEqual(new[] { "", "desktop cursor-2" }) &&
                 listed.Select(item => item.Id).SequenceEqual(new[] { OriginalId, OlderId }),
                 "Antigravity honors native pagination and retains the authoritative desktop IDs");
+            var workspaces = await adapter.WorkspacesAsync(ct);
+            check(adapter.Info.CanWorkspaces && adapter.Info.WorkspaceReadOnly &&
+                workspaces.SequenceEqual(new[] { new WorkspaceInfo("selected-project", "演示项目", workspacePath) }) &&
+                listed[0].WorkspacePath == workspacePath && listed[1].IsProjectless,
+                "Antigravity lists native projects and groups conversations using their native project metadata");
 
             var created = await adapter.CreateAsync("controller-form-id", "原生新会话", ct);
             check(created.Id == CreatedId && desktop.CreateBody?["title"]?.ToString() == "原生新会话" &&
                 desktop.CreateBody?["projectId"]?.ToString() == "fixture-project" && desktop.CreateBody?["id"] is null,
                 "Antigravity does not reuse controller draft IDs when creating a desktop conversation");
+            created = await adapter.CreateAsync("controller-form-id", "指定项目", workspacePath, ct);
+            check(created.Id == CreatedId && created.WorkspacePath == workspacePath &&
+                desktop.CreateBody?["projectId"]?.ToString() == "selected-project",
+                "Antigravity creates in the selected project even when the sidecar has a different default");
             await adapter.ArchiveAsync(OriginalId, true, ct);
             check(desktop.UpdateBody?["conversationId"]?.ToString() == OriginalId &&
                 desktop.UpdateBody?["annotations"]?["archived"]?.GetValue<bool>() == true,
@@ -84,9 +103,7 @@ internal static class AntigravityChecks
         }
         finally
         {
-            File.Delete(transcript);
-            for (DirectoryInfo? path = logDirectory; path is not null && path.FullName != dataRoot; path = path.Parent) path.Delete();
-            Directory.Delete(dataRoot);
+            Directory.Delete(root, recursive: true);
         }
     }
 
@@ -162,7 +179,8 @@ internal static class AntigravityChecks
 
         private static object Conversation(string id, string title, string time, string runState = "RUN_STATE_IDLE") => new
         {
-            id, annotations = new { title }, state = new { updateTime = time, runState }
+            id, annotations = new { title }, state = new { updateTime = time, runState },
+            metadata = new { projectId = id == OriginalId ? "selected-project" : "" }
         };
     }
 }

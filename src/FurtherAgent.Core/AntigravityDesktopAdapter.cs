@@ -16,6 +16,7 @@ public sealed class AntigravityDesktopAdapter : IAgentAdapter
     private readonly Func<string, string, CancellationToken, Task> submit;
     private readonly CancellationTokenSource lifetime = new();
     private readonly SemaphoreSlim gate = new(1, 1);
+    private volatile IReadOnlyDictionary<string, WorkspaceInfo> workspaceSnapshot = new Dictionary<string, WorkspaceInfo>();
     private volatile bool observed;
     private SessionView? view;
     private Task? polling;
@@ -24,7 +25,8 @@ public sealed class AntigravityDesktopAdapter : IAgentAdapter
     private (string Path, long Length, DateTime Modified)? historyStamp;
     private List<ChatEntry>? history;
 
-    public AgentInfo Info { get; } = new("antigravity", "Antigravity", true, "原生桌面会话 · 历史由 Antigravity 本地记录提供", CanCreate: true, CanArchive: true);
+    public AgentInfo Info { get; } = new("antigravity", "Antigravity", true, "原生桌面会话 · 历史由 Antigravity 本地记录提供",
+        CanCreate: true, CanArchive: true, CanWorkspaces: true, WorkspaceReadOnly: true);
     public event Action<SessionView>? Changed;
     public event Action<string>? Faulted { add { } remove { } }
 
@@ -57,6 +59,7 @@ public sealed class AntigravityDesktopAdapter : IAgentAdapter
 
     public async Task<IReadOnlyList<SessionInfo>> ListAsync(CancellationToken ct)
     {
+        var workspaces = await ReadWorkspacesAsync(ct);
         var sessions = new Dictionary<string, SessionInfo>(StringComparer.OrdinalIgnoreCase);
         var visited = new HashSet<string>();
         string token = "";
@@ -66,18 +69,67 @@ public sealed class AntigravityDesktopAdapter : IAgentAdapter
             foreach (var item in result["conversations"] as JsonArray ?? [])
             {
                 if (item is JsonObject row && Guid.TryParse(Text(row["id"]), out var id))
-                    sessions.TryAdd(id.ToString("D"), Session(row));
+                    sessions.TryAdd(id.ToString("D"), Session(row, workspaces));
             }
             token = Text(result["nextPageToken"]);
         } while (token.Length > 0 && visited.Count < 9 && visited.Add(token));
         return sessions.Values.OrderByDescending(s => s.SortTime).ToArray();
     }
 
-    public async Task<SessionInfo> CreateAsync(string id, string title, CancellationToken ct)
+    public Task<SessionInfo> CreateAsync(string id, string title, CancellationToken ct) => CreateAsync(id, title, "", ct);
+
+    public async Task<SessionInfo> CreateAsync(string id, string title, string cwd, CancellationToken ct)
     {
+        var workspaces = await ReadWorkspacesAsync(ct);
+        string targetProject = projectId;
+        if (cwd.Length > 0)
+        {
+            var matches = workspaces.Values.Where(w => string.Equals(w.Path, cwd,
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)).ToArray();
+            if (matches.Length != 1) throw new IOException("找不到唯一对应的 Antigravity 项目，请刷新工作空间后重试。");
+            targetProject = matches[0].Id;
+        }
         var request = new JsonObject { ["title"] = title };
-        if (projectId.Length > 0) request["projectId"] = projectId;
-        return Session(Conversation(await RequestAsync("CreateConversation", request, ct)));
+        if (targetProject.Length > 0) request["projectId"] = targetProject;
+        var row = Conversation(await RequestAsync("CreateConversation", request, ct));
+        return Session(row, workspaces, targetProject);
+    }
+
+    public async Task<IReadOnlyList<WorkspaceInfo>> WorkspacesAsync(CancellationToken ct) =>
+        (await ReadWorkspacesAsync(ct)).Values.OrderBy(w => w.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+
+    private async Task<Dictionary<string, WorkspaceInfo>> ReadWorkspacesAsync(CancellationToken ct)
+    {
+        var result = new Dictionary<string, WorkspaceInfo>(StringComparer.Ordinal);
+        string projects = Path.Combine(dataRoot, "..", "config", "projects");
+        foreach (string file in Directory.Exists(projects) ? Directory.EnumerateFiles(projects, "*.json") : [])
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                await using var input = File.OpenRead(file);
+                if (await JsonNode.ParseAsync(input, cancellationToken: ct) is not JsonObject project ||
+                    project["projectResources"]?["resources"] is not JsonArray resources) continue;
+                string id = Text(project["id"]);
+                if (id.Length == 0) continue;
+                foreach (var resource in resources.OfType<JsonObject>())
+                {
+                    string folder = Text(resource["gitFolder"]?["folderUri"] ?? resource["folder"]?["folderUri"]);
+                    if (!Uri.TryCreate(folder, UriKind.Absolute, out var uri) || !uri.IsFile) continue;
+                    string path = uri.LocalPath;
+                    // Antigravity escapes the drive colon, which .NET initially parses as a Unix-style URI path.
+                    if (OperatingSystem.IsWindows() && path is ['/', var drive, ':', '/', ..] && char.IsAsciiLetter(drive))
+                        path = path[1..].Replace('/', '\\');
+                    path = Path.TrimEndingDirectorySeparator(path);
+                    string name = Text(project["name"]);
+                    result.TryAdd(id, new(id, name.Length > 0 ? name : Path.GetFileName(path), path));
+                    break;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { }
+        }
+        workspaceSnapshot = result;
+        return result;
     }
 
     public async Task ArchiveAsync(string id, bool archived, CancellationToken ct)
@@ -94,6 +146,7 @@ public sealed class AntigravityDesktopAdapter : IAgentAdapter
         try
         {
             if (view is not null && view.Id != id) { view = null; submittedAt = null; previousMessages = null; }
+            await ReadWorkspacesAsync(ct);
             view = await ReadViewAsync(id, ct);
             polling ??= PollAsync();
             return view;
@@ -132,7 +185,7 @@ public sealed class AntigravityDesktopAdapter : IAgentAdapter
     private async Task<SessionView> ReadViewAsync(string id, CancellationToken ct)
     {
         var row = Conversation(await RequestAsync("GetConversation", new { conversationId = id }, ct));
-        var session = Session(row);
+        var session = Session(row, workspaceSnapshot);
         if (session.Id != id) throw new IOException("Antigravity 返回的原会话与当前会话不一致。");
         var messages = await ReadHistoryAsync(id, ct);
         string status = Text(row["state"]?["runState"]) switch
@@ -218,11 +271,14 @@ public sealed class AntigravityDesktopAdapter : IAgentAdapter
     private static JsonObject Conversation(JsonObject result) => (result["conversation"] as JsonObject ?? result)
         is { } row && Guid.TryParse(Text(row["id"]), out _) ? row : throw new IOException("Antigravity 返回了无效的会话标识。");
 
-    private static SessionInfo Session(JsonObject row)
+    private static SessionInfo Session(JsonObject row, IReadOnlyDictionary<string, WorkspaceInfo> workspaces, string fallbackProject = "")
     {
         string title = Text(row["annotations"]?["title"]);
         if (title.Length == 0) title = Text(row["state"]?["summary"]);
-        return new(SessionId(Text(row["id"])), title.Length > 0 ? title : "Antigravity 会话", Text(row["state"]?["updateTime"]));
+        string project = Text(row["metadata"]?["projectId"]);
+        if (project.Length == 0) project = fallbackProject;
+        return new(SessionId(Text(row["id"])), title.Length > 0 ? title : "Antigravity 会话", Text(row["state"]?["updateTime"]),
+            workspaces.GetValueOrDefault(project)?.Path ?? "", IsProjectless: project is "" or "default-cli-project");
     }
 
     private static string Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : "";

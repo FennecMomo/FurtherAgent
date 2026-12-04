@@ -20,15 +20,17 @@ public partial class MainWindow
     }
     private void FillWorkspacePicker(string? selectedPath)
     {
-        var choices = workspaces.Concat(sessions.Select(s => s.WorkspacePath).Where(path => !string.IsNullOrWhiteSpace(path))
-            .Select(path => new WorkspaceInfo("", WorkspaceGroup.FolderName(path), path)))
+        var choices = (agent?.WorkspaceReadOnly == true
+            ? workspaces.Prepend(new WorkspaceInfo("", "默认项目", ""))
+            : workspaces.Concat(sessions.Select(s => s.WorkspacePath).Where(path => !string.IsNullOrWhiteSpace(path))
+                .Select(path => new WorkspaceInfo("", WorkspaceGroup.FolderName(path), path))))
             .DistinctBy(w => WorkspaceGroup.Key(w.Path)).OrderBy(w => w.Name).ToArray();
         NewWorkspace.ItemsSource = choices;
         NewWorkspace.SelectedItem = choices.FirstOrDefault(w => WorkspaceGroup.Key(w.Path) == WorkspaceGroup.Key(selectedPath ?? "")) ?? choices.FirstOrDefault();
     }
     private async void Workspace_Click(object sender, RoutedEventArgs e)
     {
-        if (actionBusy || workspaceBusy || remote is null || agent?.CanWorkspaces != true) return;
+        if (actionBusy || workspaceBusy || remote is null || agent is not { CanWorkspaces: true, WorkspaceReadOnly: false }) return;
         string path = (NewOverlay.IsVisible ? (NewWorkspace.SelectedItem as WorkspaceInfo)?.Path : null)
             ?? (SessionList.SelectedItem as WorkspaceGroup)?.Path ?? sessions.FirstOrDefault(s => s.Id == selectedId)?.WorkspacePath ?? "";
         CloseOverlays(); WorkspaceOverlay.Visibility = Visibility.Visible; WorkspaceError.Text = ""; WorkspaceFolderName.Clear();
