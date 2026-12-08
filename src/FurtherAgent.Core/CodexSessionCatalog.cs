@@ -5,20 +5,20 @@ namespace FurtherAgent.Core;
 internal static class CodexSessionCatalog
 {
     private const int MaxEntries = 300;
-    // The native default only lists CLI and desktop sources. Keep other top-level sessions, including app-server creations.
+    // Exec is also used by desktop sessions, so distinguish headless runs by originator.
     private static readonly string[] UserSources = ["cli", "vscode", "exec", "appServer", "unknown"];
 
-    public static async Task<IReadOnlyList<SessionInfo>> ReadNativeAsync(ICodexMetadata server, CancellationToken ct)
+    public static async Task<IReadOnlyList<SessionInfo>> ReadNativeAsync(ICodexMetadata server, IReadOnlySet<string> internalIds, CancellationToken ct)
     {
-        var active = await ReadPagesAsync(server, archived: false, ct);
+        var active = await ReadPagesAsync(server, internalIds, archived: false, ct);
         // The previous index included archived conversations as well.
-        var archived = await ReadPagesAsync(server, archived: true, ct);
+        var archived = await ReadPagesAsync(server, internalIds, archived: true, ct);
         return active.Concat(archived).DistinctBy(session => session.Id)
             .OrderByDescending(session => session.SortTime).ThenBy(session => session.Id, StringComparer.Ordinal)
             .Take(MaxEntries).ToArray();
     }
 
-    private static async Task<IReadOnlyList<SessionInfo>> ReadPagesAsync(ICodexMetadata server, bool archived, CancellationToken ct)
+    private static async Task<IReadOnlyList<SessionInfo>> ReadPagesAsync(ICodexMetadata server, IReadOnlySet<string> internalIds, bool archived, CancellationToken ct)
     {
         var sessions = new Dictionary<string, SessionInfo>(StringComparer.Ordinal);
         var cursors = new HashSet<string>(StringComparer.Ordinal);
@@ -34,7 +34,7 @@ internal static class CodexSessionCatalog
             foreach (var thread in rows.OfType<JsonObject>())
             {
                 string? id = Text(thread["id"]);
-                if (string.IsNullOrWhiteSpace(id) || IsInternal(thread)) continue;
+                if (string.IsNullOrWhiteSpace(id) || internalIds.Contains(id) || IsInternal(thread)) continue;
                 string? title = Text(thread["name"]);
                 if (string.IsNullOrWhiteSpace(title)) title = SessionInfo.FormatListLabel(Text(thread["preview"]));
                 sessions.TryAdd(id, new(id, title ?? "", (thread["recencyAt"] ?? thread["updatedAt"])?.ToString() ?? "", Text(thread["cwd"]) ?? ""));
@@ -49,7 +49,27 @@ internal static class CodexSessionCatalog
     private static bool IsInternal(JsonObject thread) =>
         (thread["source"] is JsonObject source && (source["subAgent"] is not null || source["subagent"] is not null)) ||
         (Text(thread["threadSource"] ?? thread["thread_source"]) is "guardian_review" or "subagent") ||
-        !string.IsNullOrWhiteSpace(Text(thread["parentThreadId"]));
+        !string.IsNullOrWhiteSpace(Text(thread["parentThreadId"])) || IsHeadlessExec(thread);
+
+    internal static bool IsHeadlessExec(JsonObject metadata) =>
+        Text(metadata["source"]) == "exec" && Text(metadata["originator"]) == "codex_exec";
+
+    internal static (string Id, JsonObject Payload)? ReadRolloutMetadata(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            var chars = new char[65536]; int length = 0, value;
+            while (length < chars.Length && (value = reader.Read()) >= 0 && value != '\n') chars[length++] = (char)value;
+            if (JsonNode.Parse(new string(chars, 0, length)) is JsonObject metadata &&
+                Text(metadata["type"]) == "session_meta" && metadata["payload"] is JsonObject payload &&
+                Text(payload["id"]) is { Length: > 0 } id)
+                return (id, payload);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
+        return null;
+    }
 
     public static IEnumerable<SessionInfo> Enrich(string home, IEnumerable<SessionInfo> sessions)
     {
@@ -65,22 +85,16 @@ internal static class CodexSessionCatalog
             if (idEnd >= 73 && name[^37] == '_' && Guid.TryParseExact(name.AsSpan(idEnd - 36), "D", out _))
                 idEnd -= 37;
             if (idEnd < 36 || !result.TryGetValue(name[(idEnd - 36)..idEnd], out var session)) continue;
+            if (ReadRolloutMetadata(path) is not { } metadata || metadata.Id != session.Id) continue;
+            if (IsInternal(metadata.Payload))
+            { result.Remove(session.Id); continue; }
             try
             {
-                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                using var reader = new StreamReader(stream);
-                // Metadata is the first JSONL record; never read the full long history.
-                var chars = new char[65536]; int length = 0, value;
-                while (length < chars.Length && (value = reader.Read()) >= 0 && value != '\n') chars[length++] = (char)value;
-                var metadata = JsonNode.Parse(new string(chars, 0, length));
-                if (metadata?["type"]?.ToString() != "session_meta" || metadata["payload"] is not JsonObject payload || Text(payload["id"]) != session.Id) continue;
-                if (IsInternal(payload))
-                { result.Remove(session.Id); continue; }
-                string cwd = Text(payload["cwd"]) ?? session.Cwd;
+                string cwd = Text(metadata.Payload["cwd"]) ?? session.Cwd;
                 var modified = new DateTimeOffset(File.GetLastWriteTimeUtc(path));
                 result[session.Id] = session with { Cwd = cwd, UpdatedAt = (modified > session.SortTime ? modified : session.SortTime).ToString("O") };
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
         return result.Values;
     }

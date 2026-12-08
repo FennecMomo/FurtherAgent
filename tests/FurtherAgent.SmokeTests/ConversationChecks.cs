@@ -12,11 +12,15 @@ internal static class ConversationChecks
         try
         {
             string ordinary = Guid.NewGuid().ToString(), guardian = Guid.NewGuid().ToString(), worker = Guid.NewGuid().ToString();
-            void Metadata(string id, object source) => File.WriteAllText(Path.Combine(home, "sessions", $"rollout-{id}.jsonl"),
-                Json.Node(new { type = "session_meta", payload = new { id, cwd = "D:/project", source } }).ToJsonString() + "\n");
+            string headless = Guid.NewGuid().ToString(), desktopExec = Guid.NewGuid().ToString();
+            void Metadata(string id, object source, string? originator = null) => File.WriteAllText(Path.Combine(home, "sessions", $"rollout-{id}.jsonl"),
+                Json.Node(new { type = "session_meta", payload = new { id, cwd = "D:/project", source, originator } }).ToJsonString() + "\n");
             Metadata(ordinary, "cli"); Metadata(guardian, new { subagent = new { other = "guardian" } }); Metadata(worker, new { subagent = new { thread_spawn = new { parent_thread_id = ordinary } } });
-            var listed = CodexSessionCatalog.Enrich(home, [new(ordinary, "Guardian review", ""), new(guardian, "renamed review", ""), new(worker, "worker", "")]).ToList();
-            check(listed.Count == 1 && listed[0].Id == ordinary && listed[0].Cwd == "D:/project", "catalog filters internal source metadata, not ordinary user titles");
+            Metadata(headless, "exec", "codex_exec"); Metadata(desktopExec, "exec", "Codex Desktop");
+            var listed = CodexSessionCatalog.Enrich(home, [new(ordinary, "Guardian review", ""), new(guardian, "renamed review", ""), new(worker, "worker", ""),
+                new(headless, "background command", ""), new(desktopExec, "desktop exec", "")]).ToList();
+            check(listed.Select(s => s.Id).ToHashSet().SetEquals([ordinary, desktopExec]) && listed.All(s => s.Cwd == "D:/project"),
+                "stored catalog hides internal and headless rollouts while retaining ordinary titles and desktop exec");
         }
         finally { Directory.Delete(home, true); }
         RunCatalogAsync(check).GetAwaiter().GetResult();
@@ -45,10 +49,10 @@ internal static class ConversationChecks
     public static async Task RunCatalogAsync(Action<bool, string> check)
     {
         await using var server = new CatalogMetadata();
-        var native = await CodexSessionCatalog.ReadNativeAsync(server, default);
-        check(native.Select(thread => thread.Id).SequenceEqual(new[] { "ordinary", "archived", "older" }) && native[0].Title == "Guardian review",
-            "native catalog excludes internal records without rollouts and retains normal and archived user chats");
-        check(native[2].Title == "older title…" && SessionInfo.FormatListLabel(new string('a', 158) + "📎extra").Length == 159,
+        var native = await CodexSessionCatalog.ReadNativeAsync(server, new HashSet<string> { "headless-indexed" }, default);
+        check(native.Select(thread => thread.Id).SequenceEqual(new[] { "ordinary", "archived", "desktop-exec", "older" }) && native[0].Title == "Guardian review",
+            "native catalog filters headless exec from source metadata or the state index and preserves desktop exec");
+        check(native[^1].Title == "older title…" && SessionInfo.FormatListLabel(new string('a', 158) + "📎extra").Length == 159,
             "native title fallback stays on one bounded line and never splits a surrogate pair");
         check(server.Calls.Select(call => (call["archived"]!.GetValue<bool>(), call["cursor"]?.GetValue<string>())).SequenceEqual(
             new (bool, string?)[] { (false, null), (false, "next"), (true, null) }) &&
@@ -75,6 +79,9 @@ internal static class ConversationChecks
                           {"id":"ordinary","name":"Guardian review","updatedAt":15,"recencyAt":30,"source":"vscode"}],"nextCursor":"next"}
                 """ : """
                 {"data":[{"id":"worker","name":"worker","updatedAt":17,"parentThreadId":"ordinary"},
+                          {"id":"headless-indexed","name":"indexed","updatedAt":48,"source":"exec","threadSource":"user"},
+                          {"id":"headless-native","name":"shell","updatedAt":45,"source":"exec","originator":"codex_exec","threadSource":"user"},
+                          {"id":"desktop-exec","name":"desktop","updatedAt":18,"source":"exec","originator":"Codex Desktop"},
                           {"id":"older","preview":"older title\nsecond line of the prompt","updatedAt":10,"source":"appServer"}],"nextCursor":null}
                 """;
             return Task.FromResult(JsonNode.Parse(page)!);

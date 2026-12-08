@@ -39,7 +39,23 @@ internal static class CodexDesktopSidebar
         const string subagents = "SELECT id FROM threads WHERE source LIKE '{\"subagent\":%'";
         const string typed = subagents + " OR thread_source IN ('guardian_review', 'subagent')";
         string path = Path.Combine(home, "state_5.sqlite");
-        return new(ReadValues(path, typed) ?? ReadValues(path, subagents) ?? [], StringComparer.OrdinalIgnoreCase);
+        var ids = new HashSet<string>(ReadValues(path, typed) ?? ReadValues(path, subagents) ?? [], StringComparer.OrdinalIgnoreCase);
+        const string exec = " FROM threads WHERE source='exec'";
+        ids.UnionWith(ReadValues(path, "SELECT id" + exec + " AND originator='codex_exec'") ?? []);
+
+        // Backfilled rows may lack originator although their rollout still records it.
+        const string rollouts = "SELECT rollout_path" + exec;
+        foreach (string rollout in ReadValues(path, rollouts + " AND (originator IS NULL OR originator='')") ??
+            ReadValues(path, rollouts) ?? [])
+        {
+            if (!Path.IsPathFullyQualified(rollout)) continue;
+            string relative = Path.GetRelativePath(home, rollout);
+            string directory = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[0];
+            if (directory is not ("sessions" or "archived_sessions")) continue;
+            if (CodexSessionCatalog.ReadRolloutMetadata(rollout) is { } metadata &&
+                CodexSessionCatalog.IsHeadlessExec(metadata.Payload)) ids.Add(metadata.Id);
+        }
+        return ids;
     }
 
     private static HashSet<string> ExtractIds(JsonElement array)
