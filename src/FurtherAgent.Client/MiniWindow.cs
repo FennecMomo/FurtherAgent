@@ -62,7 +62,7 @@ internal sealed partial class MiniWindow : Window
         public TranscriptRow(bool isUser, Func<MarkdownView.Attachment, FrameworkElement?> attachmentFactory)
         {
             IsUser = isUser;
-            Body = new MarkdownView { LimitLength = false, IsTabStop = false, AttachmentFactory = attachmentFactory };
+            Body = new MarkdownView { IsMiniTranscript = true, LimitLength = false, IsTabStop = false, AttachmentFactory = attachmentFactory };
             if (isUser)
             {
                 var label = new TextBlock
@@ -482,7 +482,11 @@ internal sealed partial class MiniWindow : Window
                 context.Children.RemoveAt(index);
                 context.Children.Insert(index, new TranscriptRow(isUser, CreateChatImageVisual));
             }
-            var row = (TranscriptRow)context.Children[index++];
+            var row = (TranscriptRow)context.Children[index];
+            double gap = index == 0 ? 0 : ((TranscriptRow)context.Children[index - 1]).IsUser == isUser
+                ? MarkdownView.MiniParagraphGap : MarkdownView.MiniLineHeight;
+            row.Margin = new Thickness(0, gap, 0, 0);
+            index++;
             string markdown = ChatPresentation.Display(message).Text;
             if (row.Body.Markdown != markdown) row.Body.Markdown = markdown;
             else if (imagesChanged && MarkdownView.Attachments(markdown).Any()) row.Body.RefreshAttachmentVisuals();

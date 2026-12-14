@@ -38,6 +38,9 @@ public sealed class MarkdownView : RichTextBox
         new FrameworkPropertyMetadata(false, FrameworkPropertyMetadataOptions.Inherits, (d, _) => ((MarkdownView)d).Refresh()));
     public Func<Attachment, FrameworkElement?>? AttachmentFactory { get; init; }
     internal bool LimitLength { get; init; } = true;
+    internal bool IsMiniTranscript { get; init; }
+    internal const double MiniParagraphGap = 6;
+    internal const double MiniLineHeight = 20;
     public static readonly DependencyProperty MarkdownProperty = DependencyProperty.Register(nameof(Markdown), typeof(string), typeof(MarkdownView),
         new PropertyMetadata("", (d, _) => ((MarkdownView)d).Refresh()));
     public string Markdown { get => (string)GetValue(MarkdownProperty); set => SetValue(MarkdownProperty, value); }
@@ -91,7 +94,13 @@ public sealed class MarkdownView : RichTextBox
             var p = new Paragraph { Margin = codex ? new Thickness(0, 2, 0, 14) : new Thickness(0, 2, 0, 6) };
             string value = line;
             var heading = Regex.Match(line, @"^(#{1,6})\s+(.+)$");
-            if (heading.Success) { p.FontSize = 23 - heading.Groups[1].Length * 1.5; p.FontWeight = FontWeights.SemiBold; value = heading.Groups[2].Value; }
+            if (heading.Success)
+            {
+                int level = heading.Groups[1].Length;
+                p.FontSize = IsMiniTranscript ? doc.FontSize + (level == 1 ? 2 : 1) : 23 - level * 1.5;
+                p.FontWeight = FontWeights.SemiBold;
+                value = heading.Groups[2].Value;
+            }
             else if (line.StartsWith(">")) { value = line[1..].TrimStart(); p.BorderThickness = new Thickness(3, 0, 0, 0); p.BorderBrush = Brushes.DarkSeaGreen; p.Padding = new Thickness(10, 0, 0, 0); }
             else if (Regex.IsMatch(line, @"^\s*[-*+]\s+\[[ xX]\]\s+"))
             {
@@ -105,6 +114,12 @@ public sealed class MarkdownView : RichTextBox
             InlineText(p, value); doc.Blocks.Add(p);
         }
         if (code.Length > 0) AddCode(doc, code.ToString());
+        if (IsMiniTranscript)
+        {
+            doc.LineHeight = MiniLineHeight;
+            foreach (Block block in doc.Blocks)
+                block.Margin = new Thickness(block.Margin.Left, block == doc.Blocks.FirstBlock ? 0 : MiniParagraphGap, 0, 0);
+        }
         Document = doc;
     }
     private static void AddCode(FlowDocument doc, string value) => doc.Blocks.Add(new Paragraph(new Run(value.TrimEnd('\n')))
