@@ -689,6 +689,7 @@ public partial class MainWindow : Window
         SendButton.Content = uncertain ? "核对发送" : DeliveryMode == "queue" || current?.CanSteer == false ? "排队发送"
             : DeliveryMode == "steer" || current?.Status is "active" or "running" ? "追加指令" : "发送";
         StopButton.IsEnabled = enabled && (current?.CanStop ?? current?.Status == "active");
+        UpdateComposerActions();
     }
     private async Task ActionAsync(Func<RpcPeer, Task> action)
     {
@@ -898,6 +899,14 @@ public partial class MainWindow : Window
     }
     private void Composer_KeyDown(object sender, KeyEventArgs e)
     { if (e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.Control && SendButton.IsEnabled) { e.Handled = true; Send_Click(sender, e); } }
+    private void ConversationMenu_Click(object sender, RoutedEventArgs e)
+    {
+        var button = (Button)sender;
+        button.ContextMenu.PlacementTarget = button;
+        button.ContextMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+        button.ContextMenu.IsOpen = true;
+    }
+
     private void CopyChat_Click(object sender, RoutedEventArgs e)
     { try { if (transcriptText.Length > 0) { Clipboard.SetText(transcriptText); StatusBar.Text = "对话已复制。"; } } catch (Exception ex) { Error(ex); } }
     private async void New_Click(object sender, RoutedEventArgs e)

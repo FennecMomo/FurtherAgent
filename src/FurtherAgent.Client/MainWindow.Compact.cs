@@ -19,9 +19,18 @@ public partial class MainWindow
         Composer.TextChanged += (_, _) =>
         {
             if (activeDevice is null || selectedId is null) return;
+            UpdateComposerActions();
             drafts[selectedId] = Composer.Text;
             if (miniWindows.TryGetValue((activeDevice, selectedId), out var mini)) mini.SetDraft(Composer.Text);
         };
+    }
+
+    private void UpdateComposerActions()
+    {
+        bool hasContent = !string.IsNullOrWhiteSpace(Composer.Text) || attachedFiles.Count > 0;
+        StopButton.Visibility = StopButton.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+        InterruptSendButton.Visibility = InterruptSendButton.IsEnabled && hasContent ? Visibility.Visible : Visibility.Collapsed;
+        SendButton.Visibility = StopButton.IsEnabled && !hasContent && !SendUncertain ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void Compact_Click(object sender, RoutedEventArgs e)

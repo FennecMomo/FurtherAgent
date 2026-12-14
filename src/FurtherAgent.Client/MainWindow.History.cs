@@ -17,6 +17,8 @@ public partial class MainWindow
         ChatScroll.AddHandler(Mouse.PreviewMouseWheelEvent, new MouseWheelEventHandler(ChatHistoryWheel), true);
         ChatScroll.ScrollChanged += async (_, e) =>
         {
+            if (e.OriginalSource != ChatScroll) return;
+            UpdateJumpButton();
             if (!restoringScroll && e.VerticalChange < 0 && e.ExtentHeightChange == 0 && e.ViewportHeightChange == 0 && ChatScroll.VerticalOffset <= 50)
                 await LoadOlderHistoryAsync();
         };
@@ -27,7 +29,14 @@ public partial class MainWindow
         OlderHistoryButton.Visibility = same && History.HasOlder ? Visibility.Visible : Visibility.Collapsed;
         OlderHistoryButton.IsEnabled = !historyBusy && remote?.IsConnected == true;
         OlderHistoryButton.Content = historyBusy ? "正在加载更早记录…" : "加载更早记录";
-        LatestHistoryButton.Visibility = same && History.ReadingOlder ? Visibility.Visible : Visibility.Collapsed;
+        UpdateJumpButton();
+    }
+    private void UpdateJumpButton()
+    {
+        bool aboveBottom = ChatScroll.ScrollableHeight - ChatScroll.VerticalOffset > 30;
+        LatestHistoryButton.Visibility = current is not null && current.Id == selectedId && (aboveBottom || History.ReadingOlder)
+            ? Visibility.Visible : Visibility.Collapsed;
+        LatestHistoryButton.IsEnabled = !historyBusy;
     }
     private static DependencyObject? HistoryParent(DependencyObject item) => item is FrameworkContentElement content
         ? content.Parent : item is Visual or System.Windows.Media.Media3D.Visual3D ? VisualTreeHelper.GetParent(item) : null;
@@ -45,6 +54,7 @@ public partial class MainWindow
     private async void OlderHistory_Click(object sender, RoutedEventArgs e) => await LoadOlderHistoryAsync();
     private void LatestHistory_Click(object sender, RoutedEventArgs e)
     {
+        if (!History.ReadingOlder) { ChatScroll.ScrollToEnd(); return; }
         if (History.ShowLatest() is { } view && view.Id == selectedId)
         { RenderSnapshot(view, true); ChatScroll.UpdateLayout(); ChatScroll.ScrollToEnd(); }
     }

@@ -58,7 +58,7 @@ public sealed class MarkdownView : RichTextBox
         bool codex = VisualTheme.GetIsCodex(this);
         var doc = new FlowDocument { PagePadding = new Thickness(0), TextAlignment = codex ? TextAlignment.Left : TextAlignment.Justify, FontFamily = codex ? VisualTheme.CodexFont : new FontFamily("Microsoft YaHei UI"), FontSize = codex ? 14 : 13,
             Language = System.Windows.Markup.XmlLanguage.GetLanguage(codex ? "zh-CN" : Language.IetfLanguageTag),
-            Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(codex ? "#202123" : "#202C32")), LineStackingStrategy = codex ? LineStackingStrategy.BlockLineHeight : LineStackingStrategy.MaxHeight, LineHeight = codex ? 22 : double.NaN };
+            Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(codex ? "#202123" : "#202C32")), LineStackingStrategy = codex ? LineStackingStrategy.BlockLineHeight : LineStackingStrategy.MaxHeight, LineHeight = codex ? 23 : double.NaN };
         string text = Markdown ?? "";
         if (LimitLength && text.Length > 30000) text = text[..30000] + "\n[显示已截断]";
         string[] lines = text.Replace("\r", "").Split('\n');
@@ -73,7 +73,7 @@ public sealed class MarkdownView : RichTextBox
                 foreach (string cell in line.Trim().Trim('|').Split('|').Take(20))
                 {
                     var para = new Paragraph { Margin = new Thickness(0) }; InlineText(para, cell.Trim());
-                    row.Cells.Add(new TableCell(para) { BorderBrush = Brushes.LightGray, BorderThickness = new Thickness(.5), Padding = new Thickness(6) });
+                    row.Cells.Add(new TableCell(para) { BorderBrush = Brushes.LightGray, BorderThickness = new Thickness(.5), Padding = new Thickness(8, 5, 8, 5) });
                 }
                 table.RowGroups[0].Rows.Add(row); continue;
             }
@@ -87,17 +87,18 @@ public sealed class MarkdownView : RichTextBox
             if (line.Trim().Length == 0)
             {
                 // A blank line ends a compact list; retain separation from the next paragraph.
-                if (codex && doc.Blocks.LastBlock is Paragraph { Tag: "list" } lastList)
-                    lastList.Margin = new Thickness(12, 0, 0, 6);
+                if (!IsMiniTranscript && doc.Blocks.LastBlock is Paragraph { Tag: "list" } lastList)
+                    lastList.Margin = new Thickness(12, 0, 0, 9);
                 continue;
             }
-            var p = new Paragraph { Margin = codex ? new Thickness(0, 2, 0, 14) : new Thickness(0, 2, 0, 6) };
+            var p = new Paragraph { Margin = new Thickness(0, 0, 0, 9) };
             string value = line;
             var heading = Regex.Match(line, @"^(#{1,6})\s+(.+)$");
             if (heading.Success)
             {
                 int level = heading.Groups[1].Length;
-                p.FontSize = IsMiniTranscript ? doc.FontSize + (level == 1 ? 2 : 1) : 23 - level * 1.5;
+                p.FontSize = doc.FontSize + (IsMiniTranscript ? (level == 1 ? 2 : 1) : Math.Max(1, 4 - level));
+                p.Margin = new Thickness(0, 0, 0, 5);
                 p.FontWeight = FontWeights.SemiBold;
                 value = heading.Groups[2].Value;
             }
@@ -106,10 +107,10 @@ public sealed class MarkdownView : RichTextBox
             {
                 bool done = Regex.IsMatch(line, @"\[[xX]\]");
                 value = Regex.Replace(line, @"^\s*[-*+]\s+\[[ xX]\]\s+", done ? "☑ " : "☐ ");
-                p.Tag = "list"; p.Margin = codex ? new Thickness(12, 0, 0, 0) : new Thickness(12, 2, 0, 6);
+                p.Tag = "list"; p.Margin = new Thickness(12, 0, 0, 4);
             }
-            else if (Regex.IsMatch(line, @"^\s*[-*+]\s+")) { value = Regex.Replace(line, @"^\s*[-*+]\s+", "• "); p.Tag = "list"; p.Margin = codex ? new Thickness(12, 0, 0, 0) : new Thickness(12, 2, 0, 6); }
-            else if (Regex.IsMatch(line, @"^\s*\d+[.)]\s+")) { value = line.TrimStart(); p.Tag = "list"; p.Margin = codex ? new Thickness(12, 0, 0, 0) : new Thickness(12, 2, 0, 6); }
+            else if (Regex.IsMatch(line, @"^\s*[-*+]\s+")) { value = Regex.Replace(line, @"^\s*[-*+]\s+", "• "); p.Tag = "list"; p.Margin = new Thickness(12, 0, 0, 4); }
+            else if (Regex.IsMatch(line, @"^\s*\d+[.)]\s+")) { value = line.TrimStart(); p.Tag = "list"; p.Margin = new Thickness(12, 0, 0, 4); }
             else if (line.Trim() is "---" or "***") { p.BorderThickness = new Thickness(0, 0, 0, 1); p.BorderBrush = Brushes.LightGray; value = ""; }
             InlineText(p, value); doc.Blocks.Add(p);
         }
@@ -120,10 +121,15 @@ public sealed class MarkdownView : RichTextBox
             foreach (Block block in doc.Blocks)
                 block.Margin = new Thickness(block.Margin.Left, block == doc.Blocks.FirstBlock ? 0 : MiniParagraphGap, 0, 0);
         }
+        else if (doc.Blocks.LastBlock is { } last)
+        {
+            var margin = last.Margin;
+            last.Margin = new Thickness(margin.Left, margin.Top, margin.Right, 0);
+        }
         Document = doc;
     }
     private static void AddCode(FlowDocument doc, string value) => doc.Blocks.Add(new Paragraph(new Run(value.TrimEnd('\n')))
-    { FontFamily = new FontFamily("Consolas"), Background = new SolidColorBrush(Color.FromRgb(230, 235, 229)), Padding = new Thickness(10), Margin = new Thickness(0, 6, 0, 10) });
+    { FontFamily = new FontFamily("Consolas, Microsoft YaHei UI"), Background = new SolidColorBrush(Color.FromRgb(243, 245, 247)), Padding = new Thickness(10), Margin = new Thickness(0, 6, 0, 10) });
     private void InlineText(Paragraph paragraph, string value)
     {
         var output = paragraph.Inlines;

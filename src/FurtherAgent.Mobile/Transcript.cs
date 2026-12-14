@@ -118,7 +118,7 @@ public static class Transcript
             if (operation)
                 html.Append($"<p class='operation'>{E(OperationSummary.Display(entry).Text)}</p>");
             else
-                html.Append($"<section id='m-{(view.History?.Start ?? 0) + i}'><article class='{kind}'><div class='body'>{content}</div><a class='copy' aria-label='复制消息' href='fa-copy://{i}'>复制</a></article></section>");
+                html.Append($"<section id='m-{(view.History?.Start ?? 0) + i}'><article class='{kind}'><div class='body'>{content}</div><a class='copy' aria-label='复制消息' href='fa-copy://{i}'></a></article></section>");
         }
         if (operationGroup) html.Append("</details></section>");
         if (readingOlder) html.Append("<p class='history'><a href='fa-history://latest'>回到最新记录</a></p>");
@@ -148,7 +148,14 @@ public static class Transcript
 <!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <style>
-:root{color-scheme:light dark;--bg:#fff;--card:#fff;--operations:#f5f6f7;--text:#202428;--muted:#708176;--line:#e0e7df;--user:#e4efe7}*{box-sizing:border-box}body{margin:0;padding:12px 18px 20px;background:var(--bg);color:var(--text);font:16px/1.65 system-ui,sans-serif;overflow-wrap:anywhere}article{margin:0 0 20px}.user{background:var(--user);border-radius:20px;padding:12px 15px;margin-left:28px}.assistant{padding:0;margin:0 0 24px}.copy{display:block;width:44px;padding:10px 0;font-size:12px;text-decoration:none;color:var(--muted)}.user .copy{padding-bottom:0}p{margin:8px 0}p:first-child{margin-top:0}p:last-child{margin-bottom:0}h1,h2,h3{font-size:18px;line-height:1.4}pre{overflow-x:auto;background:var(--bg);padding:12px;border-radius:9px;font:12px/1.65 monospace;white-space:pre}code{font:13px monospace;background:var(--bg)}table{display:block;overflow-x:auto;border-collapse:collapse;font-size:13px}td,th{border:1px solid var(--line);padding:7px 10px;min-width:70px}blockquote{margin:10px 0;border-left:3px solid #81ad93;padding-left:12px;color:var(--muted)}a{color:#428062}img{max-width:100%}details{margin:10px 0;font-size:13px;color:var(--muted)}.operations{background:var(--operations);border-radius:12px;padding:12px 14px}.operation{border-top:1px solid var(--line);padding:8px 0}summary{min-height:24px;line-height:24px}summary{cursor:pointer}.empty{text-align:center;padding:64px 20px;color:var(--muted)}.empty b{color:var(--text);font-size:20px}ul,ol{padding-left:22px}@media(prefers-color-scheme:dark){:root{--bg:#101c17;--card:#182820;--operations:#182820;--text:#e4ece6;--muted:#a1b4a7;--line:#2b4034;--user:#264637}}
+:root{color-scheme:light dark;--bg:#fff;--card:#fff;--operations:#f5f6f7;--text:#202428;--muted:#708176;--line:#e0e7df;--user:#e4efe7}*{box-sizing:border-box}body{margin:0;padding:12px 18px 20px;background:var(--bg);color:var(--text);font:16px/1.65 system-ui,sans-serif;overflow-wrap:anywhere}article{margin:0 0 20px}.user{background:var(--user);border-radius:20px;padding:12px 15px;margin-left:28px}.assistant{padding:0;margin:0 0 24px}.copy{width:44px;justify-content:center;vertical-align:middle;font:20px/1 system-ui;text-decoration:none}
+.copy::before{content:"";width:12px;height:14px;border:1.6px solid currentColor;border-radius:3px;box-shadow:-4px -4px 0 -2px var(--card),-4px -4px currentColor}
+.user .copy::before{box-shadow:-4px -4px 0 -2px var(--user),-4px -4px currentColor}
+.body{display:contents}
+.body>p:last-child{display:inline}
+.body>p:only-child{margin:0}
+#jump{position:fixed;bottom:10px;left:50%;transform:translateX(-50%);width:44px;height:44px;border-radius:50%;border:1px solid var(--line);color:var(--text);background:var(--card);font-size:22px;box-shadow:0 2px 8px #0002}
+p{margin:8px 0}p:first-child{margin-top:0}p:last-child{margin-bottom:0}h1,h2,h3,h4,h5,h6{font-size:17px;line-height:1.45;margin:14px 0 6px}h1{font-size:18px}.body>:first-child{margin-top:0}ul,ol{margin-block:8px}li+li{margin-top:3px}pre{overflow-x:auto;background:var(--bg);padding:12px;border-radius:9px;font:14px/1.55 monospace;white-space:pre}code{font:14px monospace;background:var(--bg)}table{display:block;overflow-x:auto;border-collapse:collapse;font-size:14px}td,th{border:1px solid var(--line);padding:7px 10px;min-width:70px}blockquote{margin:10px 0;border-left:3px solid #81ad93;padding-left:12px;color:var(--muted)}a{color:#428062}img{max-width:100%}details{margin:10px 0;font-size:13px;color:var(--muted)}.operations{background:var(--operations);border-radius:12px;padding:12px 14px}.operation{border-top:1px solid var(--line);padding:8px 0}summary{min-height:24px;line-height:24px}summary{cursor:pointer}.empty{text-align:center;padding:64px 20px;color:var(--muted)}.empty b{color:var(--text);font-size:20px}ul,ol{padding-left:22px}@media(prefers-color-scheme:dark){:root{--bg:#101c17;--card:#182820;--operations:#182820;--text:#e4ece6;--muted:#a1b4a7;--line:#2b4034;--user:#264637}}
 .attachment-image{display:block;margin:12px 0;max-width:320px}.attachment-image img{display:block;object-fit:contain;border-radius:10px;background:var(--operations)}.attachment-image span{display:block;font-size:12px;color:var(--muted)}
 .attachment-preview{display:inline-flex;align-items:center;min-height:44px;margin:4px 0;padding:6px 12px;border:1px solid var(--line);border-radius:10px;text-decoration:none}
 .file-list{max-height:240px;overflow:auto}.files>details>summary{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -157,14 +164,26 @@ public static class Transcript
 #chat{max-width:720px;margin-inline:auto}
 body{padding-inline:clamp(12px,4vw,24px)}
 a{color:var(--link)}
-pre,code{background:var(--code)}
+pre,code{background:var(--code)}pre code{font:inherit}pre.plain{font:inherit;background:transparent;padding:0}
 .user{margin-left:clamp(12px,7vw,36px)}
 .copy,.history a{display:inline-flex;align-items:center;min-height:44px;padding-block:0}
 .history a{padding-inline:14px}
 a:active{opacity:.65}
 a:focus-visible,summary:focus-visible{outline:2px solid var(--link);outline-offset:2px}
 @media(prefers-color-scheme:dark){:root{--link:#9fd6b5;--code:#1b2e24}}
-</style></head><body><main id="chat"></main><script>
+</style></head><body><main id="chat"></main>
+<button id="jump" hidden aria-label="回到最新消息">↓</button>
+<script>
+const jump=document.getElementById('jump');
+function updateJump(){jump.hidden=document.documentElement.scrollHeight-innerHeight-scrollY<=100;}
+jump.onclick=()=>{
+ armed=false;
+ const latest=document.querySelector('.history a[href="fa-history://latest"]');
+ if(latest)latest.click();else scrollTo(0,document.documentElement.scrollHeight);
+};
+addEventListener('scroll',updateJump,{passive:true});
+addEventListener('resize',updateJump);
+if(window.ResizeObserver)new ResizeObserver(updateJump).observe(document.getElementById('chat'));
 let armed=false,loading=false,touchY=null;
 const attachmentImages=new Map();
 function setAttachmentImage(id,version,data){
@@ -222,6 +241,7 @@ function renderTranscript(html,reset,prepend){
   const a=aid&&document.getElementById(aid);
   if(!reset&&(prepend||!bottom)&&a)scrollTo(0,scrollY+a.getBoundingClientRect().top-ay);
   else scrollTo(0,reset||bottom?document.body.scrollHeight:y);
+  updateJump();
  });
 }
 </script></body></html>

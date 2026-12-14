@@ -29,7 +29,7 @@ public sealed partial class MainPage : ContentPage
     private readonly Button emptyAction;
     private string? backgroundServiceError;
     private readonly Editor composer = new() { Placeholder = "连接设备后，在这里发送消息…", AutoSize = EditorAutoSizeOption.TextChanges,
-        MinimumHeightRequest = 54, MaximumHeightRequest = 140, FontSize = 15, BackgroundColor = Colors.Transparent };
+        MinimumHeightRequest = 44, MaximumHeightRequest = 140, FontSize = 15, BackgroundColor = Colors.Transparent };
     private readonly Button send, stop, files, models, prompts, conversations, voice;
     private readonly Dictionary<string, List<RemoteFile>> uploads = [];
     private string scope = "", draftKey = "", lastSession = "", lastHtml = "";
@@ -66,7 +66,7 @@ public sealed partial class MainPage : ContentPage
         var connection = new Grid { ColumnSpacing = 6, ColumnDefinitions = [new(GridLength.Star), new(GridLength.Auto)] };
         connection.Add(deviceButton); connection.Add(connectionState, 1);
         var heading = new VerticalStackLayout { Spacing = 0, VerticalOptions = LayoutOptions.Center, Children = { title, connection } };
-        var header = new Grid { Padding = new Thickness(10, 6, 10, 2), ColumnSpacing = 7,
+        var header = new Grid { Padding = new Thickness(8, 2, 8, 2), ColumnSpacing = 4,
             ColumnDefinitions = [new(GridLength.Auto), new(GridLength.Star), new(GridLength.Auto)] };
         conversations.BackgroundColor = Colors.Transparent;
         conversations.SetAppTheme(Button.ImageSourceProperty, ImageSource.FromFile("ic_menu.png"), ImageSource.FromFile("ic_menu_white.png"));
@@ -105,7 +105,7 @@ public sealed partial class MainPage : ContentPage
         files.BackgroundColor = voice.BackgroundColor = Colors.Transparent;
         send.CornerRadius = stop.CornerRadius = 22;
         stop.BackgroundColor = Ui.Green; Ui.SetAction(stop, "停止", true);
-        var primaryAction = new Grid(); primaryAction.Add(stop); primaryAction.Add(send);
+        var primaryAction = new HorizontalStackLayout { Spacing = 4, Children = { stop, send } };
         var controls = new Grid { ColumnSpacing = 4, ColumnDefinitions = [new(GridLength.Auto), new(GridLength.Star), new(GridLength.Auto), new(GridLength.Auto)] };
         controls.Add(files); controls.Add(models, 1); controls.Add(voice, 2); controls.Add(primaryAction, 3);
         var input = new VerticalStackLayout { Spacing = 2, Children = { composer, controls } };
@@ -266,8 +266,8 @@ public sealed partial class MainPage : ContentPage
         bool hasQuestion = session.View?.Prompts.Any(p => p.Kind is "item/tool/requestUserInput" or CodexQuestions.AsyncKind) == true;
         Ui.SetAction(prompts, session.View?.Prompts.Count > 0 ? $"{(hasQuestion ? "回答问题" : "确认")} {session.View.Prompts.Count}" : "待确认", hasQuestion);
         conversations.IsEnabled = !session.Busy && !interactionBusy;
-        stop.IsVisible = session.View?.CanStop == true && !session.SendUncertain && !(hasDraft && session.View.CanSend);
-        send.IsVisible = !stop.IsVisible;
+        stop.IsVisible = session.View?.CanStop == true && !session.SendUncertain;
+        send.IsVisible = !stop.IsVisible || (hasDraft && session.View?.CanSend == true);
         prompts.IsVisible = session.View?.Prompts.Count > 0;
         prompts.ImageSource = null;
         prompts.Text = $"{(hasQuestion ? "待回答" : "待确认")} {session.View?.Prompts.Count}  ›";

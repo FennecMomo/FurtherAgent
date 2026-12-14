@@ -109,6 +109,8 @@ public partial class MainWindow
     private void RenderAttachments()
     {
         AttachmentSummary.Text = attachedFiles.Count == 0 ? "" : $"待发送 · {attachedFiles.Count}/20 个附件（点击发送后提交）";
+        ClearFilesButton.Visibility = attachedFiles.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        UpdateComposerActions();
         AttachmentPreviews.Children.Clear();
         if (current is null) return;
         var connection = remote; string session = current.Id; var attachments = attachedFiles;

@@ -68,21 +68,29 @@
    <Grid x:Name="ConversationPage">
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <DockPanel Margin="{DynamicResource HeaderMargin}">
-     <Button DockPanel.Dock="Right" Content="收缩" Click="Compact_Click" ToolTip="为当前会话打开独立迷你窗口，不影响主窗口" AutomationProperties.Name="为当前会话生成迷你窗口" VerticalAlignment="Top"/>
+     <Button DockPanel.Dock="Right" Content="迷你窗口" Click="Compact_Click" ToolTip="为当前会话打开独立迷你窗口，不影响主窗口" AutomationProperties.Name="为当前会话生成迷你窗口" VerticalAlignment="Top"/>
      <Border DockPanel.Dock="Right" VerticalAlignment="Top" Margin="12,0,12,0" Padding="10,6" CornerRadius="12" BorderThickness="1" BorderBrush="{DynamicResource BrushCFD9CF}" ToolTip="当前远端连接与所选 Agent 会话状态">
       <StackPanel Orientation="Horizontal"><Ellipse x:Name="ConnectionStateDot" Width="11" Height="11" Fill="#DC2626" Margin="0,0,7,0"/><TextBlock x:Name="ConnectionStateLabel" Text="已断连" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"/></StackPanel>
      </Border>
-     <Button x:Name="ArchiveButton" DockPanel.Dock="Right" Style="{StaticResource Compact}" VerticalAlignment="Top" Content="归档" Click="Archive_Click" IsEnabled="False"/><Button DockPanel.Dock="Right" Content="复制对话" Click="CopyChat_Click" Style="{StaticResource Compact}" VerticalAlignment="Top"/>
-     <StackPanel ToolTip="{Binding Text, ElementName=SessionMeta}"><TextBlock x:Name="SessionTitle" Text="从一段对话开始" FontSize="{DynamicResource HeaderSize}" FontWeight="SemiBold"/><TextBlock x:Name="SessionMeta" Visibility="{DynamicResource OriginalOnly}" Text="连接设备，选择已有会话或新建会话。" TextWrapping="Wrap" Foreground="{DynamicResource Brush748078}" Margin="0,8,0,0"/></StackPanel>
+     <Button DockPanel.Dock="Right" Content="•••" Click="ConversationMenu_Click" ToolTip="更多会话操作" AutomationProperties.Name="更多会话操作" VerticalAlignment="Top">
+      <Button.ContextMenu>
+       <ContextMenu>
+        <MenuItem Header="复制对话" Click="CopyChat_Click"/>
+        <MenuItem x:Name="ArchiveButton" Header="归档" Click="Archive_Click" IsEnabled="False"/>
+       </ContextMenu>
+      </Button.ContextMenu>
+     </Button>
+     <StackPanel ToolTip="{Binding Text, ElementName=SessionMeta}"><TextBlock x:Name="SessionTitle" TextTrimming="CharacterEllipsis" Text="从一段对话开始" FontSize="{DynamicResource HeaderSize}" FontWeight="SemiBold"/><TextBlock x:Name="SessionMeta" Visibility="{DynamicResource OriginalOnly}" Text="连接设备，选择已有会话或新建会话。" TextWrapping="Wrap" Foreground="{DynamicResource Brush748078}" Margin="0,8,0,0"/></StackPanel>
     </DockPanel>
     <Grid Grid.Row="1">
 
 
      <StackPanel Panel.ZIndex="1" x:Name="EmptyState" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="410"><TextBlock x:Name="EmptyTitle" Text="你的 Agent，随时继续。" FontSize="26" FontWeight="SemiBold" TextAlignment="Center"/><TextBlock x:Name="EmptyDescription" Text="在这里阅读消息、给出指令并处理确认。&#10;设备和服务端配置都在「设置」中。" TextAlignment="Center" Foreground="{DynamicResource Brush7A877E}" TextWrapping="Wrap" Margin="0,16,0,20"/><Button x:Name="EmptyConnect" Content="连接远端设备" Click="OpenConnect_Click" HorizontalAlignment="Center"/></StackPanel>
-     <ScrollViewer x:Name="ChatScroll" VerticalScrollBarVisibility="{DynamicResource ConversationScrollBar}" HorizontalScrollBarVisibility="Disabled"><StackPanel><StackPanel Orientation="Horizontal" HorizontalAlignment="Center"><Button x:Name="OlderHistoryButton" Content="加载更早记录" Visibility="Collapsed" Click="OlderHistory_Click"/><Button x:Name="LatestHistoryButton" Content="返回最新" Visibility="Collapsed" Click="LatestHistory_Click"/></StackPanel><ItemsControl x:Name="Messages"><ItemsControl.ItemTemplate><DataTemplate><local:ChatMessageView/></DataTemplate></ItemsControl.ItemTemplate></ItemsControl><StackPanel x:Name="OutputFilesPanel"/></StackPanel></ScrollViewer>
+     <ScrollViewer x:Name="ChatScroll" MaxWidth="880" VerticalScrollBarVisibility="{DynamicResource ConversationScrollBar}" HorizontalScrollBarVisibility="Disabled"><StackPanel><StackPanel Orientation="Horizontal" HorizontalAlignment="Center"><Button x:Name="OlderHistoryButton" Content="加载更早记录" Visibility="Collapsed" Click="OlderHistory_Click"/></StackPanel><ItemsControl x:Name="Messages"><ItemsControl.ItemTemplate><DataTemplate><local:ChatMessageView/></DataTemplate></ItemsControl.ItemTemplate></ItemsControl><StackPanel x:Name="OutputFilesPanel"/></StackPanel></ScrollViewer>
+     <Button x:Name="LatestHistoryButton" Content="↓" FontSize="18" Width="36" Height="36" Padding="0" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,8" ToolTip="回到最新消息" AutomationProperties.Name="回到最新消息" Visibility="Collapsed" Click="LatestHistory_Click"/>
     </Grid>
-    <Border Grid.Row="2" x:Name="PromptBorder" Visibility="Collapsed" Background="{DynamicResource BrushFFF2D7}" CornerRadius="9" Padding="15" Margin="0,8,0,10" MaxHeight="235"><ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel x:Name="PromptPanel"/></ScrollViewer></Border>
-    <StackPanel x:Name="ComposerStack" Grid.Row="3">
+    <Border Grid.Row="2" x:Name="PromptBorder" MaxWidth="880" Visibility="Collapsed" Background="{DynamicResource BrushFFF2D7}" CornerRadius="9" Padding="15" Margin="0,8,0,10" MaxHeight="235"><ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel x:Name="PromptPanel"/></ScrollViewer></Border>
+    <StackPanel x:Name="ComposerStack" MaxWidth="880" Grid.Row="3">
      <WrapPanel x:Name="ConversationTools" Margin="0,0,0,4">
       <Button x:Name="PasteImageButton" Style="{StaticResource IconButton}" Click="PasteImage_Click" ToolTip="粘贴图片" AutomationProperties.Name="粘贴图片"><Path Width="14" Height="14" Stretch="Uniform" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Data="M3,3 L17,3 17,17 3,17 Z M3,13 L7,9 11,13 14,10 17,13 M7,6 L8,6 8,7 7,7 Z"/></Button>
       <Button x:Name="UploadButton" Style="{StaticResource IconButton}" Click="Upload_Click" IsEnabled="False" ToolTip="添加文件" AutomationProperties.Name="添加文件"><Path Width="14" Height="14" Stretch="Uniform" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Data="M7,11 L12,6 Q16,2 18,6 Q19,8 16,11 L9,18 Q5,21 2,17 Q0,14 4,10 L11,3 M5,13 L12,6"/></Button>

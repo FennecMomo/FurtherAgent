@@ -62,6 +62,7 @@ internal sealed partial class MiniWindow : Window
         public TranscriptRow(bool isUser, Func<MarkdownView.Attachment, FrameworkElement?> attachmentFactory)
         {
             IsUser = isUser;
+            if (isUser) Background = new SolidColorBrush(Color.FromRgb(240, 246, 253));
             Body = new MarkdownView { IsMiniTranscript = true, LimitLength = false, IsTabStop = false, AttachmentFactory = attachmentFactory };
             if (isUser)
             {
@@ -187,6 +188,21 @@ internal sealed partial class MiniWindow : Window
         scroll.PreviewMouseLeftButtonUp += (_, e) => { if (dragging) { EndDrag(); e.Handled = true; } };
         scroll.LostMouseCapture += (_, _) => dragging = false;
         Grid.SetRow(scroll, 1); surface.Children.Add(scroll);
+        var jump = new Button
+        {
+            Content = "↓", ToolTip = "回到最新消息", Visibility = Visibility.Collapsed,
+            Width = 30, Height = 30, Padding = new Thickness(0), Margin = new Thickness(0, 0, 0, 4),
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom
+        };
+        AutomationProperties.SetName(jump, "回到最新消息");
+        Grid.SetRow(jump, 1); surface.Children.Add(jump);
+        scroll.ScrollChanged += (_, _) => jump.Visibility = !followLatest ? Visibility.Visible : Visibility.Collapsed;
+        jump.Click += (_, _) =>
+        {
+            followLatest = true;
+            jump.Visibility = Visibility.Collapsed;
+            RenderLatestMessages();
+        };
         var splitter = new GridSplitter { Height = 5, HorizontalAlignment = HorizontalAlignment.Stretch, Background = Brushes.Transparent, ResizeDirection = GridResizeDirection.Rows, ResizeBehavior = GridResizeBehavior.PreviousAndNext };
         Grid.SetRow(splitter, 2); surface.Children.Add(splitter);
         var input = new Grid(); input.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); input.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
