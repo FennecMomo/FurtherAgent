@@ -7,6 +7,11 @@ public static class MauiProgram
 
 public sealed class App : Application
 {
+#if FURTHER_LITE
+    internal static bool Lite => true;
+#else
+    internal static bool Lite => false;
+#endif
     public App() => Microsoft.Maui.Controls.PlatformConfiguration.AndroidSpecific.Application.SetWindowSoftInputModeAdjust(
         this, Microsoft.Maui.Controls.PlatformConfiguration.AndroidSpecific.WindowSoftInputModeAdjust.Resize);
 

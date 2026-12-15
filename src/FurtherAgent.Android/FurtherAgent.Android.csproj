@@ -20,13 +20,23 @@
     <!-- Preserve binary locality for APK deltas; assembly blobs already contain compressed assemblies. -->
     <AndroidStoreUncompressedFileExtensions>.so</AndroidStoreUncompressedFileExtensions>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(FurtherLite)' == 'true'">
+    <ApplicationTitle>FurtherAgent Lite</ApplicationTitle>
+    <ApplicationId>top.fennecmomo.furtheragent.lite</ApplicationId>
+    <ApplicationDisplayVersion>0.1.0</ApplicationDisplayVersion>
+    <Version>0.1.0</Version>
+    <ApplicationVersion>100</ApplicationVersion>
+    <DefineConstants>$(DefineConstants);FURTHER_LITE</DefineConstants>
+  </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Maui.Controls" Version="10.0.0" />
     <ProjectReference Include="../FurtherAgent.Mobile/FurtherAgent.Mobile.csproj" />
-    <MauiIcon Include="Resources/AppIcon/appicon.svg" Color="#183F34" />
+    <MauiIcon Condition="'$(FurtherLite)' != 'true'" Include="Resources/AppIcon/appicon.svg" Color="#183F34" />
+    <MauiIcon Condition="'$(FurtherLite)' == 'true'" Include="Resources/AppIcon/liteicon.svg" Color="#244785" />
     <MauiImage Include="Resources/Images/*.svg" BaseSize="24,24" />
     <MauiAsset Include="Resources/Images/LUCIDE-LICENSE.txt" LogicalName="third-party/LUCIDE-LICENSE.txt" />
     <MauiAsset Include="../../third-party/*" LogicalName="third-party/%(Filename)%(Extension)" />
-    <MauiSplashScreen Include="Resources/AppIcon/appicon.svg" Color="#F6F8F5" BaseSize="100,100" />
+    <MauiSplashScreen Condition="'$(FurtherLite)' == 'true'" Include="Resources/AppIcon/liteicon.svg" Color="#F6F8F5" BaseSize="100,100" />
+    <MauiSplashScreen Condition="'$(FurtherLite)' != 'true'" Include="Resources/AppIcon/appicon.svg" Color="#F6F8F5" BaseSize="100,100" />
   </ItemGroup>
 </Project>

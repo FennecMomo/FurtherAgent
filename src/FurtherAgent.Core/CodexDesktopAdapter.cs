@@ -30,7 +30,16 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     private volatile bool observed = true;
     private sealed class DesktopPipeUnavailable(Exception? cause = null)
         : IOException("无法连接 Codex 桌面。请在 B 上以同一 Windows 用户打开 Codex。", cause);
-    public AgentInfo Info => new("codex", "Codex 桌面", true, "桌面实时接口与原生消息队列 · 支持远程工作空间和空会话", true, true, CanWorkspaces: true);
+    private readonly CodexLiteCatalog? lite;
+    public static CodexDesktopAdapter Lite(string directory)
+    {
+        Directory.CreateDirectory(directory);
+        return new CodexDesktopAdapter(directory, new CodexLiteCatalog(directory));
+    }
+    private CodexDesktopAdapter(string directory, CodexLiteCatalog catalog) : this(directory) => lite = catalog;
+    public AgentInfo Info => lite is not null
+        ? new("codex", "Codex Lite", true, "独立 CLI 会话", true, true, CanWorkspaces: true, DedicatedChat: true)
+        : new("codex", "Codex 桌面", true, "桌面实时接口与原生消息队列 · 支持远程工作空间和空会话", true, true, CanWorkspaces: true);
     public event Action<SessionView>? Changed;
     public event Action<string>? Faulted;
     public event Action<SessionCompletion>? Completed;
@@ -44,13 +53,16 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         Environment.GetEnvironmentVariable("CODEX_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
     internal string GeneratedImagesRoot => Path.Combine(home, "generated_images");
 
-    public Task<IReadOnlyList<WorkspaceInfo>> WorkspacesAsync(CancellationToken ct) => new CodexWorkspaces(home).ListAsync(ct);
+    public Task<IReadOnlyList<WorkspaceInfo>> WorkspacesAsync(CancellationToken ct) =>
+        lite is null ? new CodexWorkspaces(home).ListAsync(ct) : Task.FromResult<IReadOnlyList<WorkspaceInfo>>(lite.Workspaces());
     public Task<WorkspaceDirectories> BrowseDirectoriesAsync(string path, CancellationToken ct) => Task.FromResult(CodexWorkspaces.Browse(path, ct));
     public Task<WorkspaceInfo> AddWorkspaceAsync(string id, string path, string folder, CancellationToken ct) => new CodexWorkspaces(home).AddAsync(id, path, folder, ct);
-    public Task<SessionInfo> CreateAsync(string id, string title, string cwd, CancellationToken ct) => new CodexWorkspaces(home).CreateAsync(id, title, cwd, ct);
+    public Task<SessionInfo> CreateAsync(string id, string title, string cwd, CancellationToken ct) =>
+        lite is null ? new CodexWorkspaces(home).CreateAsync(id, title, cwd, ct) : lite.OpenAsync(id, cwd, title == "lite:reset", ct);
 
     public async Task<IReadOnlyList<SessionInfo>> ListAsync(CancellationToken ct)
     {
+        if (lite is not null) return lite.Sessions();
         var internalIds = CodexDesktopSidebar.ReadInternalIds(home);
         IReadOnlyList<SessionInfo>? sessions = null;
         if (Directory.Exists(home))
@@ -125,7 +137,9 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     public async Task<SessionView> AttachAsync(string id, CancellationToken ct)
     {
         if (!Guid.TryParse(id, out _)) throw new ArgumentException("会话 ID 无效。");
-        var endpoint = Environment.GetEnvironmentVariable("FURTHERAGENT_CODEX_APP_SERVER_WS_URL");
+        if (lite is not null && !lite.Sessions().Any(s => s.Id == id))
+            throw new IOException("此对话已重置，请重新选择工作区。");
+        var endpoint = lite is null ? Environment.GetEnvironmentVariable("FURTHERAGENT_CODEX_APP_SERVER_WS_URL") : "stdio";
         if (!string.IsNullOrWhiteSpace(endpoint))
         {
             if (live is not null && sessionId != id)
@@ -134,7 +148,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
                 live = null;
             }
             if (live is not null) return await live.AttachAsync(endpoint, ct);
-            var connected = new CodexLiveSession(id);
+            var connected = new CodexLiveSession(id, lite is null ? null : home);
             connected.Changed += view => Changed?.Invoke(view);
             connected.Faulted += error => { if (ReferenceEquals(live, connected)) Faulted?.Invoke(error); };
             connected.Completed += completion => Completed?.Invoke(completion);

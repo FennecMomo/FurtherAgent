@@ -233,7 +233,7 @@ function renderTranscript(html,reset,prepend){
  const anchor=[...chat.querySelectorAll('section')].find(x=>x.getBoundingClientRect().bottom>0);
  const aid=anchor?.id,ay=anchor?.getBoundingClientRect().top;
  const template=document.createElement('template');template.innerHTML=html;
- if(reset){attachmentImages.clear();chat.replaceChildren(template.content);}else patchChildren(chat,template.content);
+ if(reset){attachmentImages.clear();chat.textContent='';chat.appendChild(template.content);}else patchChildren(chat,template.content);
  setAttachmentImage('', '', '');
  armed=false;if(reset)loading=false;const version=++renderVersion;
  requestAnimationFrame(()=>{

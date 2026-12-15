@@ -12,7 +12,7 @@ internal static class ConnectionRuntime
     public static event Action? Changed;
     private static readonly SemaphoreSlim operations = new(1, 1);
     public static MobileSession NewSession() => new(action => MainThread.BeginInvokeOnMainThread(action),
-        new HistoryCache(Path.Combine(FileSystem.AppDataDirectory, "history-cache-v1")));
+        new HistoryCache(Path.Combine(FileSystem.AppDataDirectory, "history-cache-v1"))) { RequireDedicatedChat = App.Lite };
 
     private static Task<MobileSession> OpenCoreAsync(string profileServer, string code) => Connections.OpenAsync(profileServer, code, async () =>
     {
@@ -23,7 +23,16 @@ internal static class ConnectionRuntime
             if (Connections.Entries.TryGetValue(id, out var current) && ReferenceEquals(current, added))
                 CompletionNotifications.Show(id, added.DeviceName, completion);
         };
-        try { await added.ConnectAsync(RelayEndpoint.Address, code, profileServer); }
+        try
+        {
+            await added.ConnectAsync(RelayEndpoint.Address, code, profileServer);
+            if (App.Lite)
+            {
+                string path = Preferences.Get("lite-workspace." + id, "");
+                var last = added.Sessions.FirstOrDefault(s => s.Cwd == path) ?? added.Sessions.FirstOrDefault();
+                if (last is not null) await added.SelectAsync(last.Id);
+            }
+        }
         catch { await added.DisposeAsync(); throw; }
         added.Changed += () => Changed?.Invoke();
         return added;
@@ -84,7 +93,8 @@ internal static class ConnectionRuntime
                 ConnectionService.Stop();
                 return;
             }
-            foreach (var profile in saved.Connections)
+            var profiles = App.Lite ? saved.Connections.Where(p => p.Id == saved.SelectedId) : saved.Connections;
+            foreach (var profile in profiles)
             {
                 string id = DeviceConnectionPool<MobileSession>.Identity(profile.Server, profile.Code);
                 if (Connections.Entries.ContainsKey(id) || !Preferences.Get("resume-connection." + id, true)) continue;
@@ -92,7 +102,7 @@ internal static class ConnectionRuntime
                 {
                     var target = await OpenCoreAsync(profile.Server, profile.Code);
                     string thread = Preferences.Get("last-session." + id, "");
-                    if (thread.Length > 0 && target.Sessions.Any(s => s.Id == thread)) await target.SelectAsync(thread);
+                    if (!App.Lite && thread.Length > 0 && target.Sessions.Any(s => s.Id == thread)) await target.SelectAsync(thread);
                 }
                 catch { /* Offline profiles remain eligible for the next service/foreground retry. */ }
             }

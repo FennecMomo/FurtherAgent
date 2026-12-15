@@ -62,6 +62,11 @@ internal sealed class CodexAppServer : ICodexMetadata
     }
     internal static async Task<CodexAppServer> OpenAsync(string home, CancellationToken ct)
     {
+        var client = new CodexAppServer(StartProcess(home));
+        return await InitializeAsync(client, ct);
+    }
+    internal static Process StartProcess(string home)
+    {
         var start = new ProcessStartInfo(FindExecutable())
         {
             UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,
@@ -71,7 +76,11 @@ internal sealed class CodexAppServer : ICodexMetadata
         };
         start.ArgumentList.Add("app-server"); start.ArgumentList.Add("--stdio");
         start.Environment["CODEX_HOME"] = home;
-        var client = new CodexAppServer(Process.Start(start) ?? throw new IOException("无法启动 Codex 元数据接口。"));
+        start.Environment.Remove("CODEX_APP_SERVER_WS_URL");
+        return Process.Start(start) ?? throw new IOException("无法启动 Codex CLI。");
+    }
+    private static async Task<CodexAppServer> InitializeAsync(CodexAppServer client, CancellationToken ct)
+    {
         try
         {
             await client.CallAsync("initialize", new { clientInfo = new { name = "furtheragent", title = "FurtherAgent", version = "0.11.0" }, capabilities = new { experimentalApi = true } }, ct);

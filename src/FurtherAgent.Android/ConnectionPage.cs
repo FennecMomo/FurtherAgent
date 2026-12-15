@@ -81,7 +81,7 @@ internal sealed class ConnectionPage : ContentPage
             formActions, formStatus, delete);
 
         var services = Card("设备服务",
-            Action("离线留言", "会话", () => home.OpenMailboxAsync(editing), maintenanceMessage),
+            App.Lite ? Ui.Text("专属 Codex CLI 连接", 13) : Action("离线留言", "会话", () => home.OpenMailboxAsync(editing), maintenanceMessage),
             Action("语音设置", "语音设置", () => Navigation.PushAsync(new SpeechSettingsPage()), maintenanceMessage),
             Action("会话完成通知", "语音设置", () => { CompletionNotifications.OpenSettings(); return Task.CompletedTask; }, maintenanceMessage),
             notificationStatus);
@@ -102,7 +102,7 @@ internal sealed class ConnectionPage : ContentPage
                 await home.DisconnectCurrentAsync();
                 ShowMessage(maintenanceMessage, "已断开当前设备。");
             }, maintenanceMessage),
-            Action("离线界面预览", "查看离线界面预览", async () =>
+            App.Lite ? Ui.Text("FurtherAgent Lite " + AppInfo.Current.VersionString, 13) : Action("离线界面预览", "查看离线界面预览", async () =>
             {
                 await home.PreviewAsync();
                 if (Navigation.NavigationStack.LastOrDefault() == this) await Navigation.PopAsync();
@@ -286,7 +286,11 @@ internal sealed class ConnectionPage : ContentPage
         await home.ConnectAsync(ReadCode(), name.Text, editing, autoConnect.IsToggled);
         if (Navigation.NavigationStack.LastOrDefault() != this) return;
         await Navigation.PopAsync();
-        if (home.CurrentSession.View is null) home.ShowSessionDrawer();
+        if (home.CurrentSession.View is null)
+        {
+            if (App.Lite) await home.ChooseLiteWorkspaceAsync();
+            else home.ShowSessionDrawer();
+        }
     }
 
     private async Task DeleteAsync()

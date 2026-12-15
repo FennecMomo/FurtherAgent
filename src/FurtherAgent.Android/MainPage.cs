@@ -51,14 +51,14 @@ public sealed partial class MainPage : ContentPage
         Ui.TextTheme(emptyTitle); Ui.TextTheme(emptyHint);
         composer.SetAppThemeColor(Editor.TextColorProperty, Ui.Green, Colors.White);
         composer.SetAppThemeColor(Editor.PlaceholderColorProperty, Color.FromArgb("#66736D"), Color.FromArgb("#ACBCB3"));
-        conversations = Ui.Button("会话", OpenSessionsAsync);
+        conversations = Ui.Button(App.Lite ? "设置" : "会话", App.Lite ? LiteSettingsAsync : OpenSessionsAsync);
         NavigationPage.SetHasNavigationBar(this, false);
         title.MaxLines = 1; title.LineBreakMode = LineBreakMode.TailTruncation;
         Ui.TextTheme(connectionLabel);
         connectionLabel.VerticalTextAlignment = TextAlignment.Center;
         connectionLabel.MaxLines = 1;
         connectionLabel.LineBreakMode = LineBreakMode.TailTruncation;
-        deviceButton = TextAction("连接设备 ▾", SwitchDeviceAsync);
+        deviceButton = TextAction("连接设备 ▾", App.Lite ? LiteSettingsAsync : SwitchDeviceAsync);
         deviceButton.FontSize = 12; deviceButton.Padding = new Thickness(0);
         deviceButton.HorizontalOptions = LayoutOptions.Fill;
         var connectionState = new HorizontalStackLayout { Spacing = 4, Children = { connectionDot, connectionLabel } };
@@ -70,9 +70,21 @@ public sealed partial class MainPage : ContentPage
             ColumnDefinitions = [new(GridLength.Auto), new(GridLength.Star), new(GridLength.Auto)] };
         conversations.BackgroundColor = Colors.Transparent;
         conversations.SetAppTheme(Button.ImageSourceProperty, ImageSource.FromFile("ic_menu.png"), ImageSource.FromFile("ic_menu_white.png"));
-        var newChat = Ui.Button("新建会话", NewConversationAsync); newChat.BackgroundColor = Colors.Transparent;
-        newChat.SetAppTheme(Button.ImageSourceProperty, ImageSource.FromFile("ic_square_pen.png"), ImageSource.FromFile("ic_square_pen_white.png"));
-        header.Add(conversations); header.Add(heading, 1); header.Add(newChat, 2);
+        if (App.Lite)
+        {
+            title.Text = "FurtherAgent Lite";
+            conversations.SetAppTheme(Button.ImageSourceProperty, ImageSource.FromFile("ic_settings.png"), ImageSource.FromFile("ic_settings_white.png"));
+            header.Padding = new Thickness(16, 2, 8, 2);
+            header.Add(conversations, 2);
+        }
+        else
+        {
+            var newChat = Ui.Button("新建会话", NewConversationAsync);
+            newChat.BackgroundColor = Colors.Transparent;
+            newChat.SetAppTheme(Button.ImageSourceProperty, ImageSource.FromFile("ic_square_pen.png"), ImageSource.FromFile("ic_square_pen_white.png"));
+            header.Add(conversations); header.Add(newChat, 2);
+        }
+        header.Add(heading, 1);
         AlignStart(deviceButton);
         transcript.Source = new HtmlWebViewSource { Html = Transcript.Shell };
         transcript.Navigated += (_, _) => { webReady = true; QueueRender(); };
@@ -123,7 +135,7 @@ public sealed partial class MainPage : ContentPage
         var transcriptHost = new Grid { IsClippedToBounds = true, ZIndex = 0 };
         transcriptHost.SetAppThemeColor(BackgroundColorProperty, Colors.White, Color.FromArgb("#101C17"));
         transcriptHost.Add(transcript);
-        emptyAction = TextAction("", () => session.Connected ? OpenSessionsAsync() : OpenConnectionAsync());
+        emptyAction = TextAction("", () => session.Connected ? (App.Lite ? ChooseLiteWorkspaceAsync() : OpenSessionsAsync()) : OpenConnectionAsync());
         emptyAction.Padding = new Thickness(18, 0);
         emptyAction.BackgroundColor = Ui.Green; emptyAction.TextColor = Colors.White;
         emptyTitle.HorizontalTextAlignment = emptyHint.HorizontalTextAlignment = TextAlignment.Center;
@@ -136,7 +148,7 @@ public sealed partial class MainPage : ContentPage
         status.PropertyChanged += (_, args) => { if (args.PropertyName == nameof(Label.Text)) UpdateStatusVisibility(); };
         var layout = new Grid { RowDefinitions = [new(GridLength.Auto), new(GridLength.Star), new(GridLength.Auto)] };
         layout.Add(header); layout.Add(transcriptHost, 0, 1); layout.Add(footer, 0, 2);
-        Content = CreateDrawerHost(layout);
+        Content = App.Lite ? layout : CreateDrawerHost(layout);
         composer.TextChanged += (_, _) => { SaveDraft(); RefreshButtons(); };
         timer = Dispatcher.CreateTimer(); timer.Interval = TimeSpan.FromMilliseconds(400);
         timer.Tick += async (_, _) =>
@@ -235,6 +247,7 @@ public sealed partial class MainPage : ContentPage
             composer.Text = nextKey.Length > 0 ? Preferences.Get(nextKey, "") : ""; loadingDraft = false;
         }
         title.Text = session.View?.Title ?? (preview ? "离线预览" : session.Connected ? "选择会话" : "FurtherAgent");
+        if (App.Lite) title.Text = session.View is { } current ? LiteTitle(current.Cwd) : "FurtherAgent Lite";
         if (!recognizingSpeech)
             status.Text = downloadStatus ?? (session.Status + (backgroundServiceError is null ? "" : " · " + backgroundServiceError));
         deviceButton.Text = session.HasConnection ? $"{connectionNames.GetValueOrDefault(activeConnection ?? "", session.DeviceName)} ▾" : "连接设备 ▾";
@@ -284,6 +297,13 @@ public sealed partial class MainPage : ContentPage
     private void UpdateEmptyChat()
     {
         emptyChat.IsVisible = !preview && session.View is null;
+        if (App.Lite)
+        {
+            emptyTitle.Text = session.Connected ? "从哪里开始？" : "连接你的电脑";
+            emptyHint.Text = session.Connected ? "每个工作区保留一段独立对话，切回来就能继续。" : "输入 Codex Lite 接入端显示的专用授权码。";
+            emptyAction.Text = session.Connected ? "选择工作区" : "连接设备";
+            return;
+        }
         emptyTitle.Text = session.Connected ? "选择一个会话" : "连接远端设备";
         emptyHint.Text = session.Connected ? "从会话列表继续之前的工作，或创建一个新会话。" : "连接已保存的设备，或输入接入端显示的授权码。";
         emptyAction.Text = session.Connected ? "查看会话" : "连接设备";
@@ -321,7 +341,11 @@ public sealed partial class MainPage : ContentPage
     public void SaveDraft()
     {
         if (!loadingDraft && draftKey.Length > 0) Preferences.Set(draftKey, composer.Text ?? "");
-        if (activeConnection is { } id && session.View is { } view) Preferences.Set("last-session." + id, view.Id);
+        if (activeConnection is { } id && session.View is { } view)
+        {
+            Preferences.Set("last-session." + id, view.Id);
+            if (App.Lite) Preferences.Set("lite-workspace." + id, view.Cwd);
+        }
     }
     public void Detach()
     {

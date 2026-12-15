@@ -14,7 +14,7 @@ internal sealed class UpdatePage : ContentPage
     public UpdatePage()
     {
         Title = "应用更新"; Ui.Theme(this);
-        address.Text = Preferences.Get("android-update-url", "https://bridge.fennecmomo.top/files/updates/android/latest.json");
+        address.Text = Preferences.Get("android-update-url", App.Lite ? "https://bridge.fennecmomo.top/files/updates/android-lite/latest.json" : "https://bridge.fennecmomo.top/files/updates/android/latest.json");
         update = new Button { Text = "检查并更新" }; Ui.AddFeedback(update);
         update.Clicked += async (_, _) => await UpdateAsync();
         var cancel = new Button { Text = "取消下载" }; Ui.AddFeedback(cancel);

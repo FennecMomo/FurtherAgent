@@ -13,7 +13,7 @@ public sealed partial class MainPage
         !closed && !suspended && !preview && !openingCompletion
         && activeConnection == connectionId && session.View?.Id == sessionId
         && Navigation.NavigationStack.LastOrDefault() == this && Navigation.ModalStack.Count == 0
-        && !drawerLayer.IsVisible;
+        && drawerLayer?.IsVisible != true;
 
     private async Task OpenPendingCompletionAsync()
     {

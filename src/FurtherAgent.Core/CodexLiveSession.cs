@@ -6,7 +6,7 @@ namespace FurtherAgent.Core;
 // addressed to that server's single owner and to the exact selected thread.
 internal sealed class CodexLiveSession : IAsyncDisposable
 {
-    private readonly CodexLiveConnection connection = new();
+    private readonly CodexLiveConnection connection;
     private readonly object gate = new();
     private readonly CancellationTokenSource lifetime = new();
     private readonly string id;
@@ -23,8 +23,9 @@ internal sealed class CodexLiveSession : IAsyncDisposable
     public event Action<string>? Faulted;
     public event Action<SessionCompletion>? Completed;
 
-    public CodexLiveSession(string id)
+    public CodexLiveSession(string id, string? liteHome = null)
     {
+        connection = new(liteHome);
         this.id = id;
         threadId = Guid.Parse(id).ToString("D");
         connection.Received += Receive;
@@ -190,8 +191,7 @@ internal sealed class CodexLiveSession : IAsyncDisposable
                 var previous = FindTurn(turnId);
                 if (method == "turn/started" && previous is not null) return false;
                 var turn = (JsonObject)nativeTurn.DeepClone();
-                if (previous?["items"] is JsonArray existing && turn["items"] is not JsonArray { Count: > 0 })
-                    turn["items"] = existing.DeepClone();
+                if (previous?["items"] is JsonArray existing) MergeTurnItems(turn, existing);
                 turn["items"] ??= new JsonArray();
                 if (previous is null) Turns.Add(turn);
                 else Turns[Turns.IndexOf(previous)] = turn;
@@ -225,6 +225,27 @@ internal sealed class CodexLiveSession : IAsyncDisposable
             default:
                 return false;
         }
+    }
+
+    // New CLI versions can finish a turn with just its final answer. Preserve streamed
+    // user input and earlier items while still accepting corrections to the answer.
+    internal static void MergeTurnItems(JsonObject turn, JsonArray existing)
+    {
+        if (turn["items"] is not JsonArray { Count: > 0 } items)
+        {
+            turn["items"] = existing.DeepClone();
+            return;
+        }
+        if (Text(turn["itemsView"]) != "summary") return;
+        var merged = existing.DeepClone().AsArray();
+        foreach (var item in items.OfType<JsonObject>())
+        {
+            var id = Text(item["id"]);
+            var prior = id.Length == 0 ? null : merged.FirstOrDefault(x => Text(x?["id"]) == id);
+            if (prior is null) merged.Add(item.DeepClone());
+            else merged[merged.IndexOf(prior)] = item.DeepClone();
+        }
+        turn["items"] = merged;
     }
 
     private bool ApplyDelta(JsonNode args, string type, string field)

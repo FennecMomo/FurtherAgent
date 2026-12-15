@@ -99,10 +99,10 @@ public sealed partial class MainPage
     }
     private void OpenDrawer() { RenderDrawer(); drawerLayer.IsVisible = true; }
     internal void ShowSessionDrawer() => OpenDrawer();
-    private void CloseDrawer() { drawerSearch.Unfocus(); drawerLayer.IsVisible = false; }
+    private void CloseDrawer() { if (App.Lite) return; drawerSearch.Unfocus(); drawerLayer.IsVisible = false; }
     protected override bool OnBackButtonPressed()
     {
-        if (drawerLayer.IsVisible) { CloseDrawer(); return true; }
+        if (drawerLayer?.IsVisible == true) { CloseDrawer(); return true; }
         return base.OnBackButtonPressed();
     }
     private void RenderDrawer()

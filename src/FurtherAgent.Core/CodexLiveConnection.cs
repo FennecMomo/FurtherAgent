@@ -5,10 +5,10 @@ using System.Text.Json.Nodes;
 
 namespace FurtherAgent.Core;
 
-// Connect to an explicitly shared App Server. This transport never starts a
-// Codex process and never opens a second writer to the desktop's data.
-internal sealed class CodexLiveConnection : ICodexMetadata
+// Desktop uses a shared loopback socket. Lite owns a private stdio child per attached thread.
+internal sealed class CodexLiveConnection(string? liteHome = null) : ICodexMetadata
 {
+    private System.Diagnostics.Process? child;
     private readonly ClientWebSocket socket = new();
     private readonly SemaphoreSlim writer = new(1, 1);
     private readonly CancellationTokenSource lifetime = new();
@@ -20,6 +20,20 @@ internal sealed class CodexLiveConnection : ICodexMetadata
     public event Action<string>? Faulted;
 
     public async Task OpenAsync(string endpoint, CancellationToken ct)
+    {
+        if (endpoint == "stdio")
+        {
+            child = CodexAppServer.StartProcess(liteHome ?? throw new IOException("缺少 Lite 数据目录。"));
+            child.BeginErrorReadLine();
+            reader = ReadLinesAsync(child.StandardOutput, lifetime.Token);
+        }
+        else await OpenSocketAsync(endpoint, ct);
+        await CallAsync("initialize", new { clientInfo = new { name = "furtheragent", title = "FurtherAgent", version = "0.18.7" },
+            capabilities = new { experimentalApi = true } }, ct);
+        await WriteAsync(Json.Node(new { method = "initialized" }), ct);
+    }
+
+    private async Task OpenSocketAsync(string endpoint, CancellationToken ct)
     {
         if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) ||
             uri.Scheme is not ("ws" or "wss") || !uri.IsLoopback ||
@@ -38,9 +52,6 @@ internal sealed class CodexLiveConnection : ICodexMetadata
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         { throw new IOException("连接本机共享 Codex App Server 超时。"); }
         reader = ReadAsync(lifetime.Token);
-        await CallAsync("initialize", new { clientInfo = new { name = "furtheragent", title = "FurtherAgent", version = "0.17.0" },
-            capabilities = new { experimentalApi = true } }, ct);
-        await WriteAsync(Json.Node(new { method = "initialized" }), ct);
     }
 
     public async Task<JsonNode> CallAsync(string method, object args, CancellationToken ct)
@@ -72,7 +83,15 @@ internal sealed class CodexLiveConnection : ICodexMetadata
     {
         byte[] data = Encoding.UTF8.GetBytes(message.ToJsonString(Json.Options));
         await writer.WaitAsync(ct);
-        try { await socket.SendAsync(data.AsMemory(), WebSocketMessageType.Text, true, ct); }
+        try
+        {
+            if (child is null) await socket.SendAsync(data.AsMemory(), WebSocketMessageType.Text, true, ct);
+            else
+            {
+                await child.StandardInput.WriteLineAsync(Encoding.UTF8.GetString(data).AsMemory(), ct);
+                await child.StandardInput.FlushAsync(ct);
+            }
+        }
         catch (WebSocketException ex) { throw new IOException("共享 Codex App Server 已断开。", ex); }
         finally { writer.Release(); }
     }
@@ -95,11 +114,7 @@ internal sealed class CodexLiveConnection : ICodexMetadata
                 message.Position = 0;
                 var value = JsonNode.Parse(message) ?? throw new IOException("共享 Codex App Server 返回了空消息。");
                 message.SetLength(0);
-                if (value["method"] is JsonValue method)
-                    Received?.Invoke(method.GetValue<string>(), value["params"], value["id"]);
-                else if (value["id"] is JsonValue response && response.TryGetValue<long>(out long id) &&
-                    pending.TryGetValue(id, out var reply))
-                    reply.TrySetResult(value);
+                Dispatch(value);
             }
         }
         catch (Exception ex)
@@ -110,11 +125,43 @@ internal sealed class CodexLiveConnection : ICodexMetadata
         }
     }
 
+    private void Dispatch(JsonNode value)
+    {
+        if (value["method"] is JsonValue method)
+            Received?.Invoke(method.GetValue<string>(), value["params"], value["id"]);
+        else if (value["id"] is JsonValue response && response.TryGetValue<long>(out long id) &&
+            pending.TryGetValue(id, out var reply))
+            reply.TrySetResult(value);
+    }
+
+    private async Task ReadLinesAsync(StreamReader output, CancellationToken ct)
+    {
+        try
+        {
+            while (await output.ReadLineAsync(ct) is { } line)
+                Dispatch(JsonNode.Parse(line) ?? throw new IOException("Codex CLI 返回了空消息。"));
+            throw new IOException("Codex CLI 已退出。");
+        }
+        catch (Exception ex)
+        {
+            foreach (var reply in pending.Values) reply.TrySetException(new IOException("Codex CLI 已断开。", ex));
+            if (!ct.IsCancellationRequested) Faulted?.Invoke(ex.Message);
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         lifetime.Cancel();
         socket.Abort();
         if (reader is not null) await reader;
+        if (child is not null)
+        {
+            child.StandardInput.Close();
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            try { await child.WaitForExitAsync(deadline.Token); }
+            catch (OperationCanceledException) { if (!child.HasExited) child.Kill(true); await child.WaitForExitAsync(); }
+            child.Dispose();
+        }
         socket.Dispose();
         lifetime.Dispose();
         writer.Dispose();

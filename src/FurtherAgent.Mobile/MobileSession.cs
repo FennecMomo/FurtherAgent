@@ -62,7 +62,15 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     private readonly SemaphoreSlim operation = new(1, 1);
     private long generation;
     private string? selected;
+    public bool RequireDedicatedChat { get; init; }
     private string? pendingCreate;
+    private (string Path, bool Reset, string Id)? pendingLite;
+
+    private void ValidateAgent(AgentInfo? agent)
+    {
+        if (RequireDedicatedChat && agent?.DedicatedChat != true)
+            throw new IOException("请使用电脑上 Codex Lite 专用接入端的授权码。");
+    }
     public event Action? Changed;
     public event Action<SessionCompletion>? Completed;
     private readonly HashSet<string> seenCompletions = [];
@@ -148,6 +156,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
             await NegotiateAsync(Peer);
             Agent = Json.Read<AgentInfo[]>(await Peer.CallAsync("agents", null)).FirstOrDefault(a => a.Available)
                 ?? throw new IOException("远端尚无可用 Agent。");
+            ValidateAgent(Agent);
             Sessions = Sorted(await Peer.CallAsync("sessions", null));
             await RefreshWorkspaceListAsync();
             heartbeat = new(client, owner); heartbeat.Start();
@@ -166,6 +175,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
             var id = selected; long revision = generation;
             await NegotiateAsync(owner.Peer);
             var agent = Json.Read<AgentInfo[]>(await owner.Peer.CallAsync("agents", null)).FirstOrDefault(a => a.Available);
+            ValidateAgent(agent);
             var sessions = Sorted(await owner.Peer.CallAsync("sessions", null));
             SessionView? view = id is null ? null : Json.Read<SessionView>(await SessionHistory.ReadAsync(owner.Peer, "attach", new { id }));
             if (remote != owner || revision != generation) return;
@@ -238,6 +248,27 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
         }
         catch (IOException) when (!required) { /* A workspace lookup must not prevent opening the session list. */ }
     }
+
+    public Task OpenLiteAsync(string cwd, bool reset = false) => Run(async () =>
+    {
+        if (Agent?.DedicatedChat != true) throw new IOException("未连接 Lite 接入端。");
+        if (string.IsNullOrWhiteSpace(cwd)) throw new ArgumentException("请选择工作区。");
+        if (reset && (View is null || View.Cwd != cwd || View.CanStop == true || View.Status == "active" || View.Prompts.Count != 0 || SendUncertain))
+            throw new IOException("请先完成当前任务或处理待确认操作。");
+        if (pendingLite is not { } pending || pending.Path != cwd || pending.Reset != reset)
+            pendingLite = (cwd, reset, Guid.NewGuid().ToString("N"));
+        var created = Json.Read<SessionInfo>(await Peer.CallAsync("create",
+            new { id = pendingLite.Value.Id, title = reset ? "lite:reset" : "lite:open", cwd },
+            responseTimeout: TimeSpan.FromMinutes(1)));
+        var view = Json.Read<SessionView>(await SessionHistory.ReadAsync(Peer, "attach", new { id = created.Id }));
+        pendingLite = null;
+        ++generation;
+        selected = created.Id;
+        Settings = null;
+        Accept(view, true);
+        Sessions = Sorted(await Peer.CallAsync("sessions", null));
+        await RefreshFilesCoreAsync();
+    });
 
     public Task CreateAsync(string cwd = "") => Run(async () =>
     {

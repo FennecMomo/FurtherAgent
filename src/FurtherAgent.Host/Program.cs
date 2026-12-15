@@ -6,7 +6,7 @@ if (args.Contains("--help"))
     Console.WriteLine($"""
         FurtherAgent.Host [--probe | --reset-pairing]
         固定中继 {RelayEndpoint.Address}
-        通用：FURTHERAGENT_BACKEND=hermes|dsh-desktop|dsh-background|codex|antigravity、FURTHERAGENT_IDENTITY_FILE、FURTHERAGENT_NAME。
+        通用：FURTHERAGENT_BACKEND=hermes|dsh-desktop|dsh-background|codex|codex-lite|antigravity、FURTHERAGENT_IDENTITY_FILE、FURTHERAGENT_NAME。
         Hermes：HERMES_API_URL（默认 http://127.0.0.1:8642）、HERMES_API_KEY_FILE 或 HERMES_API_KEY。
         DSH：FURTHERAGENT_DSH_EXE（后台匹配运行时）、FURTHERAGENT_DSH_DESCRIPTOR（可选固定实例）；先运行 Install-DshBridge.ps1 安装对应模式插件。
         Codex：同一用户下的 Codex Desktop。共享实时接入使用 FURTHERAGENT_CODEX_APP_SERVER_WS_URL；可通过 Start-CodexSharedDesktop.ps1 一起启动。
@@ -22,15 +22,23 @@ try
 {
     string backend = Environment.GetEnvironmentVariable("FURTHERAGENT_BACKEND") ?? "hermes";
     if (backend == "antigravity") Console.OutputEncoding = System.Text.Encoding.UTF8;
-    if (backend is not ("hermes" or "dsh-desktop" or "dsh-background" or "codex" or "antigravity"))
-        throw new ArgumentException("FURTHERAGENT_BACKEND 必须是 hermes、dsh-desktop、dsh-background、codex 或 antigravity。");
+    if (backend is not ("hermes" or "dsh-desktop" or "dsh-background" or "codex" or "codex-lite" or "antigravity"))
+        throw new ArgumentException("FURTHERAGENT_BACKEND 必须是 hermes、dsh-desktop、dsh-background、codex、codex-lite 或 antigravity。");
     string defaultName = backend switch
     {
         "codex" => Environment.MachineName,
+        "codex-lite" => Environment.MachineName + " · Codex Lite",
         "hermes" => Environment.MachineName + " · Hermes",
         "antigravity" => Environment.MachineName + " · Antigravity",
         _ => Environment.MachineName + " · " + backend
     };
+    string liteHome = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FurtherAgent", "Lite", "codex");
+    if (backend == "codex-lite")
+    {
+        Environment.SetEnvironmentVariable("FURTHERAGENT_IDENTITY_FILE", Path.Combine(liteHome, "..", "lite.identity"));
+        Environment.SetEnvironmentVariable("FURTHERAGENT_NAME", defaultName);
+        Environment.SetEnvironmentVariable("FURTHERAGENT_FILES_ROOT", Path.GetFullPath(Path.Combine(liteHome, "..", "files")));
+    }
     string deviceName = Environment.GetEnvironmentVariable("FURTHERAGENT_NAME") ?? defaultName;
     void ScopeAntigravityIdentity(string server)
     {
@@ -60,6 +68,7 @@ try
     IAgentAdapter CreateAdapter(string? hermesState = null) => backend switch
     {
         "codex" => new CodexDesktopAdapter(),
+        "codex-lite" => CodexDesktopAdapter.Lite(liteHome),
         "antigravity" => new AntigravityDesktopAdapter(),
         "dsh-desktop" or "dsh-background" => new DshAdapter(descriptor, followDesktopRestarts),
         _ => new HermesAdapter(Environment.GetEnvironmentVariable("HERMES_API_URL") ?? "http://127.0.0.1:8642", key, stateDirectory: hermesState)

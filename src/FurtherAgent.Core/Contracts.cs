@@ -20,7 +20,8 @@ public record LeaseProof(string Code, string Secret);
 public record PairRequest(string Code);
 public record PairResult(string Name, string Ticket);
 public record AgentInfo(string Id, string Name, bool Available, string Detail, bool CanCreate = false, bool CanConfigure = false, bool CanFiles = false, bool CanArchive = false, bool CanChooseDelivery = false, bool CanInterruptSend = false, bool CanThumbnails = false, bool CanWorkspaces = false,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool WorkspaceReadOnly = false);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool WorkspaceReadOnly = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool DedicatedChat = false);
 public record WorkspaceInfo(string Id, string Name, string Path)
 {
     public string DisplayName => Path.Length == 0 ? Name : $"{Name} · {Path}";

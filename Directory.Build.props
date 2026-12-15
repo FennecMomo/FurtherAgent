@@ -3,8 +3,13 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>0.18.7</Version>
+    <Version>0.18.8</Version>
     <Authors>FennecMomo</Authors>
     <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(FurtherLite)' == 'true' and '$(MSBuildProjectName)' == 'FurtherAgent.Android'">
+    <BaseIntermediateOutputPath>obj/lite/</BaseIntermediateOutputPath>
+    <BaseOutputPath>bin/lite/</BaseOutputPath>
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj/**;bin/**</DefaultItemExcludes>
   </PropertyGroup>
 </Project>

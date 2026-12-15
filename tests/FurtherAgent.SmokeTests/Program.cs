@@ -13,6 +13,7 @@ void Check(bool condition, string name)
     if (!condition) throw new Exception("FAIL: " + name);
     Console.WriteLine("PASS: " + name); passed++;
 }
+if (args.Contains("--codex-lite-checks")) { await CodexLiteChecks.Run(Check); return; }
 if (args.Contains("--operation-history-checks")) { OperationHistoryChecks.Run(Check); return; }
 if (args.Contains("--mailbox-smoke")) { await MailboxChecks.Run(Check); return; }
 if (args.Contains("--slow-history-smoke")) { await SlowHistoryChecks.Run(Check); return; }
