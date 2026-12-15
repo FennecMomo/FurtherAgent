@@ -15,7 +15,7 @@ Lite 是独立的 Android 应用（包名 `top.fennecmomo.furtheragent.lite`）�
 - Windows 端使用独立身份与附件目录。请保留 `%LOCALAPPDATA%\FurtherAgent\Lite`，其中 `codex\lite-sessions.json` 保存工作区映射。不要把此目录随程序分发。
 - 每个打开的对话由接入端持有 CLI stdio 进程。切换工作区、退出手机应用不会主动停止电脑任务。接入端退出会结束这些子进程，请先等待任务完成。重启后按已保存的 ID 恢复对话，不自动重发消息。当前版本接入端会保留已打开的会话实例至退出，最多 128 个。
 - 桌面与 Lite 各自保存会话、配置、登录状态和配对信息。使用同一账号会共用额度，指向同一个目录时会改动同一批文件。
-- 使用 FurtherAgent 内置中继和局域网连接。更新检查使用独立的 `android-lite/latest.json` 地址；需单独提供版本清单和同签名更新包。不要使用普通版的清单。
+- 使用 FurtherAgent 内置中继和局域网连接。在右上角「设置 → 检查更新」使用 [Lite 更新清单](https://bridge.fennecmomo.top/files/updates/android-lite/latest.json)。首次授权安装后，若 Android 重启了应用，请再进一次检查更新。请勿填入普通版清单。
 
 ## 构建
 
