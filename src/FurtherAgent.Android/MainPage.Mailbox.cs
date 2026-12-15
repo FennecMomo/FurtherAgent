@@ -42,7 +42,7 @@ public sealed partial class MainPage
     internal async Task OpenPendingMailboxAsync()
     {
         if (CompletionNotifications.PendingMailbox is not { } id || !CompletionNotifications.Foreground ||
-            closed || suspended || openingMailbox || Navigation.ModalStack.Count > 0) return;
+            closed || suspended || modelPanel.IsVisible || openingMailbox || Navigation.ModalStack.Count > 0) return;
         if (MailboxRuntime.ViewingProfile == id)
         { CompletionNotifications.ClearMailboxPending(id); return; }
         // This route uses the saved mailbox capability even when its realtime Host is offline.

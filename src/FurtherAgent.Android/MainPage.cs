@@ -17,6 +17,8 @@ public sealed partial class MainPage : ContentPage
     private static MobileSession NewSession() => ConnectionRuntime.NewSession();
     private string? activeConnection;
     private bool connectingDevice;
+    private View chatLayer = null!;
+    private readonly ContentView modelPanel = new() { IsVisible = false, ZIndex = 20 };
     private readonly WebView transcript = new();
     private readonly Label title = Ui.Text("FurtherAgent", 17, true);
     private readonly Label status = Ui.Text("", 12);
@@ -148,7 +150,9 @@ public sealed partial class MainPage : ContentPage
         status.PropertyChanged += (_, args) => { if (args.PropertyName == nameof(Label.Text)) UpdateStatusVisibility(); };
         var layout = new Grid { RowDefinitions = [new(GridLength.Auto), new(GridLength.Star), new(GridLength.Auto)] };
         layout.Add(header); layout.Add(transcriptHost, 0, 1); layout.Add(footer, 0, 2);
-        Content = App.Lite ? layout : CreateDrawerHost(layout);
+        chatLayer = App.Lite ? layout : CreateDrawerHost(layout);
+        modelPanel.SetAppThemeColor(BackgroundColorProperty, Colors.White, Color.FromArgb("#101C17"));
+        Content = new Grid { Children = { chatLayer, modelPanel } };
         composer.TextChanged += (_, _) => { SaveDraft(); RefreshButtons(); };
         timer = Dispatcher.CreateTimer(); timer.Interval = TimeSpan.FromMilliseconds(400);
         timer.Tick += async (_, _) =>
@@ -665,7 +669,8 @@ public sealed partial class MainPage : ContentPage
     private async Task SettingsAsync() => await Act(async () =>
     {
         var settings = await session.GetSettingsAsync();
-        await Navigation.PushAsync(new ModelPage(session, settings));
+        composer.Unfocus();
+        ShowModelPanel(session, settings);
     });
     private async Task RespondAsync() => await Act(async () =>
     {

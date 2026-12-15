@@ -102,6 +102,7 @@ public sealed partial class MainPage
     private void CloseDrawer() { if (App.Lite) return; drawerSearch.Unfocus(); drawerLayer.IsVisible = false; }
     protected override bool OnBackButtonPressed()
     {
+        if (modelPanel.IsVisible) { CloseModelPanel(); return true; }
         if (drawerLayer?.IsVisible == true) { CloseDrawer(); return true; }
         return base.OnBackButtonPressed();
     }

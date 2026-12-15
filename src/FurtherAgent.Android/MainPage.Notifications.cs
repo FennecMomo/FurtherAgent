@@ -13,12 +13,12 @@ public sealed partial class MainPage
         !closed && !suspended && !preview && !openingCompletion
         && activeConnection == connectionId && session.View?.Id == sessionId
         && Navigation.NavigationStack.LastOrDefault() == this && Navigation.ModalStack.Count == 0
-        && drawerLayer?.IsVisible != true;
+        && !modelPanel.IsVisible && drawerLayer?.IsVisible != true;
 
     private async Task OpenPendingCompletionAsync()
     {
         if (CompletionNotifications.Pending is not { } pending || !CompletionNotifications.Foreground
-            || closed || suspended || openingCompletion || interactionBusy || connectingDevice
+            || closed || suspended || modelPanel.IsVisible || openingCompletion || interactionBusy || connectingDevice
             || restoringConnections || session.Busy || Navigation.ModalStack.Count > 0
             || ReferenceEquals(attemptedCompletion, pending) && DateTime.UtcNow < nextCompletionAttempt) return;
         attemptedCompletion = pending;

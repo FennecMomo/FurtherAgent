@@ -3,18 +3,40 @@ using FurtherAgent.Mobile;
 
 namespace FurtherAgent.AndroidApp;
 
-internal sealed class ModelPage : ContentPage
+public sealed partial class MainPage
 {
-    public ModelPage(MobileSession session, AgentSettings settings)
+    // Keep the Android WebView attached throughout settings changes. Detaching it
+    // during navigation can crash the native RenderThread on older WebViews.
+    private void CloseModelPanel()
     {
-        Title = "会话设置"; Ui.Theme(this);
+        if (session.Busy) return;
+        modelPanel.IsVisible = false;
+        modelPanel.Content = null;
+        chatLayer.InputTransparent = false;
+    }
+
+    private void ShowModelPanel(MobileSession session, AgentSettings settings)
+    {
+        var close = Ui.Button("取消", () => { CloseModelPanel(); return Task.CompletedTask; });
+        var reload = Ui.Button("刷新", async () =>
+        {
+            try { ShowModelPanel(session, await session.GetSettingsAsync()); }
+            catch (Exception ex) { await DisplayAlertAsync("读取失败", ex.Message, "知道了"); }
+        });
+        var heading = Ui.Text("模型与会话设置", 18, true);
+        heading.VerticalTextAlignment = TextAlignment.Center;
+        Ui.TextTheme(heading);
+        var header = new Grid { Padding = new Thickness(12, 8), ColumnSpacing = 8,
+            ColumnDefinitions = [new(GridLength.Auto), new(GridLength.Star), new(GridLength.Auto)] };
+        header.Add(close); header.Add(heading, 1); header.Add(reload, 2);
         var model = new Entry { Text = settings.Model, Placeholder = "模型 ID", IsEnabled = settings.CanChangeModel };
         var provider = new Entry { Text = settings.Provider, Placeholder = "提供商（可选）", IsEnabled = settings.CanChangeModel };
         var mode = new Picker { Title = "执行模式", ItemsSource = new[] { "Build", "Plan" }, SelectedIndex = settings.Mode == "plan" ? 1 : 0, IsEnabled = settings.CanChangeMode };
         var catalog = new Picker { Title = settings.CanChangeModel ? "选择远端可用模型" : "查看远端可用模型",
             ItemsSource = settings.Models.Select(m => m.Label + " · " + m.Provider).ToArray(), IsEnabled = settings.Models.Count > 0 };
         model.IsVisible = !settings.RequireModelSelection;
-        provider.IsEnabled = settings.CanChangeModel && !settings.RequireModelSelection;
+        provider.IsVisible = !settings.RequireModelSelection;
+        provider.IsEnabled = settings.CanChangeModel;
         var reasoning = new Picker { Title = "思考强度", IsVisible = settings.CanChangeReasoning || !string.IsNullOrEmpty(settings.ReasoningEffort) };
         Button? save = null;
         bool CanApply() => (settings.CanChangeModel || settings.CanChangeMode || settings.CanChangeReasoning) &&
@@ -44,24 +66,27 @@ internal sealed class ModelPage : ContentPage
             try
             {
                 await session.ConfigureAsync(model.Text ?? "", provider.Text ?? "", mode.SelectedIndex == 1 ? "plan" : "default", reasoning.IsEnabled ? reasoning.SelectedItem as string : null);
-                await Navigation.PopAsync();
+                CloseModelPanel();
             }
             catch (Exception ex) { await DisplayAlertAsync("设置未完成", ex.Message, "知道了"); }
             finally { save.IsEnabled = CanApply(); }
         }, true);
         save.IsEnabled = CanApply();
-        var stack = new VerticalStackLayout { Padding = 24, Spacing = 18,
-            Children = { Ui.Text("由远端 Agent 决定可用能力", 21, true), note, catalog, model, provider, reasoning, mode,
-                Ui.Text(settings.Usage ?? "此接入端暂不提供套餐限额。", 13),
-                Ui.Button("刷新模型与限额", async () =>
-                {
-                    try
-                    {
-                        var refreshed = new ModelPage(session, await session.GetSettingsAsync());
-                        Navigation.InsertPageBefore(refreshed, this); await Navigation.PopAsync();
-                    }
-                    catch (Exception ex) { await DisplayAlertAsync("读取失败", ex.Message, "知道了"); }
-                }), save } };
+        var stack = new VerticalStackLayout { Padding = new Thickness(20, 8, 20, 24), Spacing = 10 };
+        void Field(string label, View control)
+        {
+            if (!control.IsVisible) return;
+            stack.Add(Ui.Text(label, 13, true));
+            stack.Add(control);
+        }
+        stack.Add(note);
+        Field("模型", catalog);
+        Field("模型 ID", model);
+        Field("提供商", provider);
+        Field("思考强度", reasoning);
+        Field("执行模式", mode);
+        stack.Add(save);
+        stack.Add(Ui.Text(settings.Usage ?? "此接入端暂不提供套餐限额。", 13));
         if (settings.CanChangePermissions)
         {
             var permissionOptions = settings.PermissionOptions ?? (session.Agent?.Id == "codex" ? CodexPermissions.Values.Select((value, index) => new PermissionOption(value, CodexPermissions.Labels[index])).ToList() : []);
@@ -74,14 +99,23 @@ internal sealed class ModelPage : ContentPage
             {
                 if (permissions.SelectedIndex < 0) return;
                 applyPermissions!.IsEnabled = false;
-                try { await session.ConfigurePermissionsAsync(permissionOptions[permissions.SelectedIndex].Value); await Navigation.PopAsync(); }
+                try { await session.ConfigurePermissionsAsync(permissionOptions[permissions.SelectedIndex].Value); CloseModelPanel(); }
                 catch (Exception ex) { await DisplayAlertAsync("权限未修改", ex.Message, "知道了"); }
                 finally { applyPermissions.IsEnabled = true; }
             });
-            applyPermissions.IsEnabled = permissionOptions.Count > 0;
-            stack.Children.Insert(8, permissions); stack.Children.Insert(9, permissionNote); stack.Children.Insert(10, applyPermissions);
+            applyPermissions.IsEnabled = permissions.SelectedIndex >= 0;
+            permissions.SelectedIndexChanged += (_, _) => applyPermissions.IsEnabled = permissions.SelectedIndex >= 0;
+            stack.Add(new BoxView { Color = Ui.Muted, Opacity = 0.25, HeightRequest = 1, Margin = new Thickness(0, 10) });
+            Field("会话权限", permissions);
+            stack.Add(permissionNote);
+            stack.Add(applyPermissions);
         }
         foreach (var label in stack.Children.OfType<Label>()) Ui.TextTheme(label);
-        Content = new ScrollView { Content = stack };
+        var panel = new Grid { RowDefinitions = [new(GridLength.Auto), new(GridLength.Star)] };
+        panel.Add(header);
+        panel.Add(new ScrollView { Content = stack }, 0, 1);
+        modelPanel.Content = panel;
+        chatLayer.InputTransparent = true;
+        modelPanel.IsVisible = true;
     }
 }
