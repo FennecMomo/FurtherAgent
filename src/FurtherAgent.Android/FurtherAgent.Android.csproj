@@ -7,9 +7,9 @@
     <SingleProject>true</SingleProject>
     <ApplicationTitle>FurtherAgent</ApplicationTitle>
     <ApplicationId>top.fennecmomo.furtheragent</ApplicationId>
-    <ApplicationDisplayVersion>0.14.10</ApplicationDisplayVersion>
-    <Version>0.14.10</Version>
-    <ApplicationVersion>1410</ApplicationVersion>
+    <ApplicationDisplayVersion>0.14.11</ApplicationDisplayVersion>
+    <Version>0.14.11</Version>
+    <ApplicationVersion>1411</ApplicationVersion>
     <SupportedOSPlatformVersion>26.0</SupportedOSPlatformVersion>
     <AndroidPackageFormats>apk</AndroidPackageFormats>
     <PublishTrimmed>false</PublishTrimmed>
@@ -23,9 +23,9 @@
   <PropertyGroup Condition="'$(FurtherLite)' == 'true'">
     <ApplicationTitle>FurtherAgent Lite</ApplicationTitle>
     <ApplicationId>top.fennecmomo.furtheragent.lite</ApplicationId>
-    <ApplicationDisplayVersion>0.1.1</ApplicationDisplayVersion>
-    <Version>0.1.1</Version>
-    <ApplicationVersion>101</ApplicationVersion>
+    <ApplicationDisplayVersion>0.1.2</ApplicationDisplayVersion>
+    <Version>0.1.2</Version>
+    <ApplicationVersion>102</ApplicationVersion>
     <DefineConstants>$(DefineConstants);FURTHER_LITE</DefineConstants>
   </PropertyGroup>
   <ItemGroup>

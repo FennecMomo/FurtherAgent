@@ -22,6 +22,9 @@ public sealed partial class MainPage : ContentPage
     private readonly WebView transcript = new();
     private readonly Label title = Ui.Text("FurtherAgent", 17, true);
     private readonly Label status = Ui.Text("", 12);
+    private readonly Grid noticeBar = new() { IsVisible = false, ColumnSpacing = 4, Padding = new Thickness(12, 0, 4, 0),
+        ColumnDefinitions = [new(GridLength.Star), new(GridLength.Auto)] };
+    private readonly Label noticeText = Ui.Text("", 13, true);
     private readonly Label attachments = Ui.Text("", 11);
     private readonly Label connectionLabel = Ui.Text("未连接", 11, true);
     private readonly Microsoft.Maui.Controls.Shapes.Ellipse connectionDot = new() { WidthRequest = 7, HeightRequest = 7, Fill = new SolidColorBrush(Color.FromArgb("#DC2626")), VerticalOptions = LayoutOptions.Center };
@@ -41,16 +44,33 @@ public sealed partial class MainPage : ContentPage
     private bool recordingSpeech, suspended;
     private bool rendering, prependHistory, loadingOlder;
     private CancellationTokenSource? downloadCancel;
-    private string? downloadStatus;
+    private CancellationTokenSource? uploadCancel;
+    private string? transferStatus;
+    private string? webTheme;
+    private static string ChatTheme => Application.Current?.RequestedTheme == AppTheme.Dark ? "dark" : "light";
+    private void OnThemeChanged(object? sender, AppThemeChangedEventArgs args) => QueueRender();
     private bool voiceHeld, voiceDiscard, restoringConnections;
+    private string? restoreHint;
     private DateTime nextRestore = DateTime.MinValue;
 
     public MainPage()
     {
         ConnectionRuntime.Changed += OnChanged;
+        if (Application.Current is { } app) app.RequestedThemeChanged += OnThemeChanged;
         Title = "FurtherAgent"; Ui.Theme(this);
         Ui.TextTheme(title); Ui.TextTheme(status); Ui.TextTheme(attachments);
+        attachments.MaxLines = 2;
+        attachments.LineBreakMode = LineBreakMode.TailTruncation;
         Ui.TextTheme(emptyTitle); Ui.TextTheme(emptyHint);
+        var details = TextAction("详情 ›", ShowNoticeAsync);
+        SemanticProperties.SetDescription(details, "查看会话状态详情");
+        noticeText.VerticalTextAlignment = TextAlignment.Center;
+        noticeText.MaxLines = 2;
+        noticeText.LineBreakMode = LineBreakMode.TailTruncation;
+        noticeBar.SetAppThemeColor(BackgroundColorProperty, Color.FromArgb("#FFF3E6"), Color.FromArgb("#38291E"));
+        noticeText.SetAppThemeColor(Label.TextColorProperty, Color.FromArgb("#824216"), Color.FromArgb("#FFD4A6"));
+        details.SetAppThemeColor(Button.TextColorProperty, Color.FromArgb("#824216"), Color.FromArgb("#FFD4A6"));
+        noticeBar.Add(noticeText); noticeBar.Add(details, 1);
         composer.SetAppThemeColor(Editor.TextColorProperty, Ui.Green, Colors.White);
         composer.SetAppThemeColor(Editor.PlaceholderColorProperty, Color.FromArgb("#66736D"), Color.FromArgb("#ACBCB3"));
         conversations = Ui.Button(App.Lite ? "设置" : "会话", App.Lite ? LiteSettingsAsync : OpenSessionsAsync);
@@ -88,8 +108,9 @@ public sealed partial class MainPage : ContentPage
         }
         header.Add(heading, 1);
         AlignStart(deviceButton);
-        transcript.Source = new HtmlWebViewSource { Html = Transcript.Shell };
-        transcript.Navigated += (_, _) => { webReady = true; QueueRender(); };
+        transcript.SetAppThemeColor(BackgroundColorProperty, Colors.White, Color.FromArgb("#101C17"));
+        transcript.Navigated += (_, _) => { webTheme = null; webReady = true; lastHtml = lastSession = ""; QueueRender(); };
+        transcript.Source = new HtmlWebViewSource { Html = Transcript.Shell.Replace("<html lang=\"zh\">", $"<html lang=\"zh\" data-theme=\"{ChatTheme}\">") };
         transcript.Navigating += OnNavigating;
         send = Ui.Button("发送 ↑", SendAsync, true);
         stop = Ui.Button("停止", () => Act(session.StopAsync));
@@ -129,7 +150,7 @@ public sealed partial class MainPage : ContentPage
         prompts.HorizontalOptions = LayoutOptions.End;
         var footer = new VerticalStackLayout { Padding = new Thickness(12, 4, 12, 8), Spacing = 4,
             ZIndex = 2,
-            Children = { status, attachments, prompts, panel } };
+            Children = { noticeBar, status, attachments, prompts, panel } };
         // Cover the entire keyboard-following input region, including the rounded
         // panel corners and status rows; WebView can retain an old Android surface.
         footer.SetAppThemeColor(BackgroundColorProperty, Colors.White, Color.FromArgb("#101C17"));
@@ -153,7 +174,14 @@ public sealed partial class MainPage : ContentPage
         chatLayer = App.Lite ? layout : CreateDrawerHost(layout);
         modelPanel.SetAppThemeColor(BackgroundColorProperty, Colors.White, Color.FromArgb("#101C17"));
         Content = new Grid { Children = { chatLayer, modelPanel } };
-        composer.TextChanged += (_, _) => { SaveDraft(); RefreshButtons(); };
+        composer.TextChanged += (_, change) =>
+        {
+            if (loadingDraft) return;
+            SaveComposerText();
+            // Typing inside an existing draft does not change any button state.
+            if (string.IsNullOrWhiteSpace(change.OldTextValue) != string.IsNullOrWhiteSpace(change.NewTextValue))
+                RefreshButtons();
+        };
         timer = Dispatcher.CreateTimer(); timer.Interval = TimeSpan.FromMilliseconds(400);
         timer.Tick += async (_, _) =>
         {
@@ -234,8 +262,8 @@ public sealed partial class MainPage : ContentPage
     private void OnChanged()
     {
         if (closed) return;
-        var indicator = session.Indicator;
-        connectionLabel.Text = session.View?.Prompts.Any(p => p.Kind is "item/tool/requestUserInput" or CodexQuestions.AsyncKind) == true ? "等待回答" : indicator.Label;
+        var indicator = !session.HasConnection && restoreHint is not null ? AgentIndicator.From(false, true, null) : session.Indicator;
+        connectionLabel.Text = session.Connected && session.View?.Prompts.Any(p => p.Kind is "item/tool/requestUserInput" or CodexQuestions.AsyncKind) == true ? "等待回答" : indicator.Label;
         connectionDot.Fill = new SolidColorBrush(Color.FromArgb(indicator.Color));
         if (session.Connected) preview = false;
         string nextKey = session.View is { } view ? $"draft.{scope}.{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(view.Id)))}" : "";
@@ -253,7 +281,7 @@ public sealed partial class MainPage : ContentPage
         title.Text = session.View?.Title ?? (preview ? "离线预览" : session.Connected ? "选择会话" : "FurtherAgent");
         if (App.Lite) title.Text = session.View is { } current ? LiteTitle(current.Cwd) : "FurtherAgent Lite";
         if (!recognizingSpeech)
-            status.Text = downloadStatus ?? (session.Status + (backgroundServiceError is null ? "" : " · " + backgroundServiceError));
+            status.Text = transferStatus ?? (session.Status + (backgroundServiceError is null ? "" : " · " + backgroundServiceError));
         deviceButton.Text = session.HasConnection ? $"{connectionNames.GetValueOrDefault(activeConnection ?? "", session.DeviceName)} ▾" : "连接设备 ▾";
         if (drawerLayer?.IsVisible == true) RenderDrawer();
         RefreshButtons(); UpdateEmptyChat(); QueueRender();
@@ -273,8 +301,8 @@ public sealed partial class MainPage : ContentPage
         Ui.SetAction(send, session.SendUncertain ? "核对" : session.Busy ? "等待…" : view?.CanSteer == false ? "排队发送"
             : view is { CanSteer: true, Status: "active" or "running" } ? "追加指令" : "发送 ↑", true);
         stop.IsEnabled = ready && session.View!.CanStop == true;
-        files.IsEnabled = downloadCancel is not null || ready && session.Agent?.CanFiles == true;
-        string fileAction = downloadCancel is null ? "附件" : "取消下载";
+        files.IsEnabled = downloadCancel is not null || uploadCancel is not null || ready && session.Agent?.CanFiles == true;
+        string fileAction = uploadCancel is not null ? "取消上传" : downloadCancel is null ? "附件" : "取消下载";
         Ui.SetAction(files, fileAction);
         files.SetAppTheme(Button.ImageSourceProperty, Ui.Icon(fileAction), Ui.Icon(fileAction, true));
         voice.SetAppTheme(Button.ImageSourceProperty, Ui.Icon(recognizingSpeech ? "停止" : "语音"), Ui.Icon(recognizingSpeech ? "停止" : "语音", true));
@@ -294,13 +322,36 @@ public sealed partial class MainPage : ContentPage
         models.Text = string.IsNullOrWhiteSpace(effort) ? $"{model} ▾" : $"{model} · {effort} ▾";
         SemanticProperties.SetDescription(models, $"模型与思考强度，{models.Text}");
         deviceButton.IsEnabled = !interactionBusy && !session.Busy && !connectingDevice;
+        var notice = session.Connected && session.HasConfirmedSelection && !session.SendUncertain && !recognizingSpeech && downloadCancel is null && uploadCancel is null
+            ? SessionNotice.For(view, session.Agent) : null;
+        noticeText.Text = notice?.Summary ?? "";
+        noticeBar.IsVisible = notice is not null;
         UpdateStatusVisibility();
-        attachments.Text = PendingFiles.Count == 0 ? "" : "待发送：" + string.Join("、", PendingFiles.Select(f => f.Name));
+        attachments.Text = PendingFiles.Count == 0 ? "" : $"待发送 {PendingFiles.Count} 个附件 · " + string.Join("、", PendingFiles.Select(f => f.Name));
         attachments.IsVisible = PendingFiles.Count > 0;
+    }
+    private async Task ShowNoticeAsync()
+    {
+        if (interactionBusy || session.Busy || !session.Connected || SessionNotice.For(session.View, session.Agent) is not { } notice) return;
+        var origin = session;
+        string? id = origin.View?.Id;
+        bool chooseWorkspace = App.Lite && origin.View?.Status == "readOnly";
+        if (!await DisplayAlertAsync(notice.Summary, notice.Detail, chooseWorkspace ? "选择工作区" : "刷新状态", "关闭") ||
+            session != origin || origin.View?.Id != id || !origin.Connected) return;
+        if (chooseWorkspace) await ChooseLiteWorkspaceAsync();
+        else await Act(origin.RefreshAsync);
     }
     private void UpdateEmptyChat()
     {
         emptyChat.IsVisible = !preview && session.View is null;
+        if (session.HasConnection) restoreHint = null;
+        if (!session.HasConnection && restoreHint is not null)
+        {
+            emptyTitle.Text = "正在恢复连接";
+            emptyHint.Text = restoreHint;
+            emptyAction.Text = "管理连接";
+            return;
+        }
         if (App.Lite)
         {
             emptyTitle.Text = session.Connected ? "从哪里开始？" : "连接你的电脑";
@@ -323,6 +374,12 @@ public sealed partial class MainPage : ContentPage
         rendering = true;
         try
         {
+            string theme = ChatTheme;
+            if (webTheme != theme)
+            {
+                await transcript.EvaluateJavaScriptAsync($"document.documentElement.dataset.theme='{theme}';");
+                webTheme = theme;
+            }
             var renderingSession = session; bool renderingPreview = preview;
             var view = preview ? Transcript.Preview : session.View ?? new SessionView("empty", "", "", "idle", null, [], []);
             bool hasOlder = session.HasOlder, older = session.ReadingOlder;
@@ -342,10 +399,16 @@ public sealed partial class MainPage : ContentPage
         catch (Exception ex) { status.Text = "记录显示失败，可重新选择会话：" + ex.Message; }
         finally { rendering = false; }
     }
+    private void SaveComposerText()
+    {
+        if (loadingDraft || draftKey.Length == 0) return;
+        if (string.IsNullOrEmpty(composer.Text)) Preferences.Remove(draftKey);
+        else Preferences.Set(draftKey, composer.Text);
+    }
     public void SaveDraft()
     {
-        if (!loadingDraft && draftKey.Length > 0) Preferences.Set(draftKey, composer.Text ?? "");
-        if (activeConnection is { } id && session.View is { } view)
+        SaveComposerText();
+        if (activeConnection is { } id && session.HasConfirmedSelection && session.View is { } view)
         {
             Preferences.Set("last-session." + id, view.Id);
             if (App.Lite) Preferences.Set("lite-workspace." + id, view.Cwd);
@@ -356,7 +419,9 @@ public sealed partial class MainPage : ContentPage
         Suspend();
         closed = true;
         ConnectionRuntime.Changed -= OnChanged;
+        if (Application.Current is { } app) app.RequestedThemeChanged -= OnThemeChanged;
         downloadCancel?.Cancel();
+        uploadCancel?.Cancel();
         SaveDraft(); timer.Stop();
         webReady = false; lastHtml = lastSession = "";
     }
@@ -431,7 +496,11 @@ public sealed partial class MainPage : ContentPage
     }
     public async Task ResumeAsync()
     {
-        if (closed) { closed = false; ConnectionRuntime.Changed += OnChanged; timer.Start(); }
+        if (closed)
+        {
+            closed = false; ConnectionRuntime.Changed += OnChanged; timer.Start();
+            if (Application.Current is { } app) app.RequestedThemeChanged += OnThemeChanged;
+        }
         suspended = false;
         QueueRender();
         SaveDraft();
@@ -462,11 +531,13 @@ public sealed partial class MainPage : ContentPage
                 legacyDraftScopes[id] = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(profile.Server.TrimEnd('/') + "\n" + profile.Code.Trim())));
                 preferred = (id, target);
             }
+            if (restoreHint is not null && preferred is null)
+                restoreHint = "暂时连不上已保存的设备，会自动重试。请确认电脑上的接入端已启动。";
             if (activeConnection is null && !preview && preferred is { } fallback) ActivateConnection(fallback.Id, fallback.Session);
             else OnChanged();
             if (entries.Count > 0) await CompletionNotifications.RequestPermissionOnceAsync();
         }
-        catch { status.Text = "无法读取保存的连接，请在连接页检查"; }
+        catch { restoreHint = null; OnChanged(); status.Text = "无法读取保存的连接，请在连接页检查"; }
         finally { restoringConnections = false; nextRestore = DateTime.UtcNow.AddSeconds(20); }
     }
     private async Task StartConnectionServiceIfSavedAsync()
@@ -474,8 +545,16 @@ public sealed partial class MainPage : ContentPage
         try
         {
             var saved = await SavedConnections.LoadAsync();
-            if (!closed && !suspended && saved.Connections.Any(p => Preferences.Get("resume-connection." +
-                    DeviceConnectionPool<MobileSession>.Identity(p.Server, p.Code), true))) StartConnectionService();
+            var profiles = App.Lite ? saved.Connections.Where(p => p.Id == saved.SelectedId) : saved.Connections;
+            bool resume = profiles.Any(p => Preferences.Get("resume-connection." +
+                    DeviceConnectionPool<MobileSession>.Identity(p.Server, p.Code), true));
+            if (!closed && !suspended && resume) StartConnectionService();
+            if (!resume) restoreHint = null;
+            else if (!closed && !suspended && !session.HasConnection && !preview && connections.Entries.Count == 0)
+            {
+                restoreHint ??= "正在连接已保存的设备，请稍候。";
+                OnChanged();
+            }
         }
         catch { /* RestoreAsync reports a storage failure in the page status. */ }
     }
@@ -483,8 +562,12 @@ public sealed partial class MainPage : ContentPage
     {
         if (session.SendUncertain)
         {
-            if (await DisplayAlertAsync("先核对远端会话", "上次提交可能已经执行。请先刷新或在电脑核对。确认后仅恢复编辑，不会自动重发。", "我已核对", "返回"))
-                session.AcknowledgeUncertain();
+            var owner = session;
+            string originalKey = draftKey;
+            string decision = await DisplayActionSheetAsync("上次提交可能已执行，请先核对记录", "返回", null, "刷新会话", "已核对，解除发送保护");
+            if (owner != session || draftKey != originalKey) return;
+            if (decision == "刷新会话") await Act(owner.RefreshAsync);
+            if (decision == "已核对，解除发送保护") owner.AcknowledgeUncertain();
             return;
         }
         string text = composer.Text ?? ""; string key = draftKey;
@@ -570,38 +653,76 @@ public sealed partial class MainPage : ContentPage
             }
         });
     }
+    private static string FileSize(long bytes) => Transcript.FileSize(bytes);
     private async Task FileMenuAsync()
     {
         if (downloadCancel is not null) { downloadCancel.Cancel(); return; }
-        string choice = await DisplayActionSheetAsync("会话附件", "取消", null, "选择并上传文件", "查看远端输出", "清除待发送附件");
-        if (choice == "清除待发送附件") { uploads.Remove(draftKey); RefreshButtons(); return; }
+        if (uploadCancel is not null) { uploadCancel.Cancel(); return; }
+        string key = draftKey;
+        var owner = session;
+        var options = new List<string>();
+        if (owner.View?.Status != "readOnly" && PendingFiles.Count < FileTransferStore.MaxAttachments) options.Add("选择并上传文件");
+        options.Add("查看远端输出");
+        if (PendingFiles.Count > 0) options.Add("移除待发送附件");
+        string choice = await DisplayActionSheetAsync($"会话附件 · 待发送 {PendingFiles.Count}/{FileTransferStore.MaxAttachments}", "取消", null, options.ToArray());
+        if (owner != session || key != draftKey) return;
+        if (choice == "移除待发送附件")
+        {
+            var pending = PendingFiles.ToArray();
+            var labels = pending.Select((f, i) => $"{i + 1}. {f.Name} · {FileSize(f.Size)}").ToArray();
+            string remove = await DisplayActionSheetAsync("从草稿移除，电脑上的文件会保留", "取消", null, pending.Length > 1 ? [.. labels, "全部移除"] : labels);
+            if (owner != session || key != draftKey) return;
+            int index = Array.IndexOf(labels, remove);
+            if (index >= 0) PendingFiles.Remove(pending[index]);
+            if (remove == "全部移除" || PendingFiles.Count == 0) uploads.Remove(key);
+            RefreshButtons();
+            return;
+        }
         if (choice == "选择并上传文件") await Act(async () =>
         {
             var picked = await FilePicker.Default.PickAsync(new PickOptions { PickerTitle = "选择资料" });
-            if (picked is null) return;
-            string dir = Path.Combine(FileSystem.CacheDirectory, "upload-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(dir);
+            if (picked is null || owner != session || key != draftKey || closed) return;
             string name = Path.GetFileName(picked.FileName.Replace('\\', '/'));
+            if (name is "." or "..") throw new IOException("文件名无效。");
+            string dir = Path.Combine(FileSystem.CacheDirectory, "upload-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(dir);
             string local = Path.Combine(dir, string.IsNullOrWhiteSpace(name) ? "attachment" : name);
+            using var cancel = new CancellationTokenSource();
+            uploadCancel = cancel;
+            transferStatus = status.Text = "正在准备文件 · 点 × 可取消上传";
+            RefreshButtons();
             try
             {
                 await using (var source = await picked.OpenReadAsync())
                 await using (var target = File.Create(local))
                 {
                     byte[] buffer = new byte[128 * 1024]; long total = 0; int count;
-                    while ((count = await source.ReadAsync(buffer)) > 0)
-                    { total += count; if (total > FileTransferStore.MaxFileBytes) throw new IOException("文件超过 100 MiB 上限。"); await target.WriteAsync(buffer.AsMemory(0, count)); }
+                    while ((count = await source.ReadAsync(buffer, cancel.Token)) > 0)
+                    { total += count; if (total > FileTransferStore.MaxFileBytes) throw new IOException("文件超过 100 MiB 上限。"); await target.WriteAsync(buffer.AsMemory(0, count), cancel.Token); }
                 }
-                var uploaded = await session.UploadAsync(local, Progress("上传"));
-                if (!uploads.TryGetValue(draftKey, out var list)) uploads[draftKey] = list = [];
+                if (owner != session || key != draftKey) return;
+                var progress = new Progress<FileProgress>(p =>
+                {
+                    if (uploadCancel == cancel)
+                        transferStatus = status.Text = $"上传 {FileSize(p.Completed)} / {FileSize(p.Total)} · 点 × 取消";
+                });
+                var uploaded = await owner.UploadAsync(local, progress, cancel.Token);
+                if (!uploads.TryGetValue(key, out var list)) uploads[key] = list = [];
                 list.Add(uploaded); status.Text = "文件已上传，发送消息后交给 Agent";
             }
-            finally { if (File.Exists(local)) File.Delete(local); Directory.Delete(dir); }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+            { status.Text = "已取消上传，未加入待发送附件。"; }
+            catch { status.Text = "上传未完成，原草稿保留。"; throw; }
+            finally
+            {
+                uploadCancel = null; transferStatus = null;
+                File.Delete(local); Directory.Delete(dir);
+            }
         });
         if (choice == "查看远端输出") await Act(async () =>
         {
             var output = await session.ListOutputFilesAsync();
             if (output.Count == 0) { await DisplayAlertAsync("会话产物", "目前没有输出文件，可让 Agent 把结果放入会话输出目录。", "知道了"); return; }
-            string[] options = output.Select((f, i) => $"{i + 1}. {f.Name} · {f.Size / 1024d:N0} KB").ToArray();
+            string[] options = output.Select((f, i) => $"{i + 1}. {f.Name} · {FileSize(f.Size)}").ToArray();
             string selected = await DisplayActionSheetAsync("下载后可保存或分享", "取消", null, options);
             int index = Array.IndexOf(options, selected); if (index < 0) return;
             await DownloadOutputAsync(output[index]);
@@ -611,7 +732,11 @@ public sealed partial class MainPage : ContentPage
     {
         previewFile |= ChatFilePreview.RequiresClick(file);
         string key = AttachmentKey(file);
-        if (await downloadedAttachments.FindOrWaitAsync(key) is { } existing)
+        var original = session;
+        string previousKey = draftKey;
+        var existing = await downloadedAttachments.FindOrWaitAsync(key);
+        if (closed || original != session || previousKey != draftKey) return;
+        if (existing is not null)
         {
             if (previewFile) await OpenDownloadedPreviewAsync(existing);
             else await OpenDownloadedFileAsync(existing);
@@ -621,7 +746,7 @@ public sealed partial class MainPage : ContentPage
         string name = Path.GetFileName(path);
         using var cancel = new CancellationTokenSource();
         downloadCancel = cancel;
-        downloadStatus = status.Text = "正在读取文件信息 · 点击附件按钮可取消下载";
+        transferStatus = status.Text = "正在读取文件信息 · 点 × 可取消下载";
         RefreshButtons();
         var elapsed = System.Diagnostics.Stopwatch.StartNew();
         try
@@ -630,7 +755,7 @@ public sealed partial class MainPage : ContentPage
             {
                 if (downloadCancel != cancel) return;
                 double percent = p.Total == 0 ? 100 : p.Completed * 100d / p.Total;
-                downloadStatus = status.Text = $"下载 {percent:N1}% · {p.Completed / 1024d:N0}/{p.Total / 1024d:N0} KB · {p.Completed / 1024d / Math.Max(1, elapsed.Elapsed.TotalSeconds):N1} KB/s";
+                transferStatus = status.Text = $"下载 {percent:N1}% · {FileSize(p.Completed)} / {FileSize(p.Total)} · {p.Completed / 1024d / Math.Max(1, elapsed.Elapsed.TotalSeconds):N1} KiB/s";
             });
             if (previewFile) await session.DownloadPreviewAsync(file, path, progress, cancel.Token);
             else await session.DownloadAsync(file, path, progress, cancel.Token);
@@ -638,7 +763,7 @@ public sealed partial class MainPage : ContentPage
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested)
         { status.Text = "下载已取消，未完成的文件已清理。"; return; }
-        finally { downloadCancel = null; downloadStatus = null; refreshImagePreviews = true; QueueRender(); RefreshButtons(); }
+        finally { downloadCancel = null; transferStatus = null; refreshImagePreviews = true; QueueRender(); RefreshButtons(); }
         status.Text = "下载完成并已校验：" + name;
         if (previewFile) { await OpenDownloadedPreviewAsync(path); return; }
         string choice = await DisplayActionSheetAsync("下载完成：" + name, "稍后", null, "打开文件", "保存或分享");
@@ -665,7 +790,6 @@ public sealed partial class MainPage : ContentPage
         else
             await OpenDownloadedFileAsync(path);
     }
-    private IProgress<FileProgress> Progress(string action) => new Progress<FileProgress>(p => status.Text = $"{action} {p.Completed / 1024d:N0} / {p.Total / 1024d:N0} KB");
     private async Task SettingsAsync() => await Act(async () =>
     {
         var settings = await session.GetSettingsAsync();
@@ -703,10 +827,19 @@ public sealed partial class MainPage : ContentPage
             }
             prompt = current;
         }
+        Task SubmitAsync(string decision, JsonNode? answer = null)
+        {
+            var latest = owner.View?.Prompts.FirstOrDefault(item => item.Id == prompt.Id);
+            if (owner != session || owner.View?.Id != view.Id || latest is null ||
+                latest.Kind != prompt.Kind || latest.Title != prompt.Title || latest.Detail != prompt.Detail ||
+                !JsonNode.DeepEquals(latest.Payload, prompt.Payload))
+                throw new IOException("待处理事项已经变化，请重新查看内容后再确认。");
+            return owner.RespondAsync(prompt.Id, decision, answer);
+        }
         if (prompt.Kind == CodexRecovery.Kind)
         {
             if (await DisplayAlertAsync(prompt.Title, prompt.Detail, "继续任务（新一轮）", "稍后处理"))
-                await session.RespondAsync(prompt.Id, "continue");
+                await SubmitAsync("continue");
         }
         else if (prompt.Kind is "item/tool/requestUserInput" or CodexQuestions.AsyncKind && prompt.Payload?["questions"] is JsonArray questions)
         {
@@ -738,7 +871,7 @@ public sealed partial class MainPage : ContentPage
                 if (string.IsNullOrWhiteSpace(answer)) return;
                 answers[q!["id"]!.ToString()] = new JsonObject { ["answers"] = new JsonArray(JsonValue.Create(answer)) };
             }
-            await session.RespondAsync(prompt.Id, "", new JsonObject { ["answers"] = answers });
+            await SubmitAsync("", new JsonObject { ["answers"] = answers });
         }
         else if (prompt.Kind is "item/commandExecution/requestApproval" or "item/fileChange/requestApproval" or CodexPermissionRequests.Kind or "hermes/approval" or "dsh/approval")
         {
@@ -755,7 +888,7 @@ public sealed partial class MainPage : ContentPage
                 "拒绝" => "decline",
                 _ => null
             };
-            if (response is not null) await session.RespondAsync(prompt.Id, response);
+            if (response is not null) await SubmitAsync(response);
         }
         else await DisplayAlertAsync("请在远端处理", prompt.Title + "\n" + prompt.Detail, "知道了");
     });

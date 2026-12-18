@@ -49,8 +49,18 @@ internal static class PagingChecks
             await mobile.LoadOlderAsync();
             check(!mobile.ReadingOlder && mobile.View!.Messages.Count == 8 && mobile.View.Messages[^1].Text == "new 11",
                 "compaction-like rewrite invalidates old cursor without mixing histories");
+            string unrelated = Path.Combine(root, "personal.json");
+            using (var other = File.Create(unrelated)) other.SetLength(64L * 1024 * 1024);
+            File.SetLastWriteTimeUtc(unrelated, DateTime.UtcNow.AddDays(-1));
+            await cache.SaveLatestAsync(scope, mobile.View! with { CanStop = true, Prompts = [new("old", "old", "old", "old", null)] });
+            check(await cache.ReadLatestAsync(scope, "one") is { CanSend: false, CanStop: false, CanConfigure: false, Prompts.Count: 0 },
+                "cached preview strips pending approvals and live controls");
+            var incomplete = Path.Combine(root, new string('A', 64) + ".json.tmp");
+            await File.WriteAllTextAsync(incomplete, "interrupted cache write");
             await mobile.ClearCacheAsync();
-            check(Directory.GetFiles(root, "*.json").Length == 0 && mobile.View is not null, "clear cache preserves active conversation");
+            check(!File.Exists(incomplete), "clear cache also removes interrupted writes");
+            check(Directory.GetFiles(root, "*.json").SequenceEqual([unrelated]) && mobile.View is not null,
+                "eviction and clear remove only cache files, preserving unrelated JSON and the active conversation");
             string html = Transcript.Render(new("large", "", "", "idle", null,
                 Enumerable.Range(0, 100).Select(_ => new ChatEntry("系统", new string('[', 100000), new string('x', 100000))).ToList(), []));
             check(html.Length < 400000 && !html.Contains("<script>"), "huge compaction/tool data renders as bounded plain text");

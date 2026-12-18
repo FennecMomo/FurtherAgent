@@ -1,5 +1,3 @@
-using System.Net.Http.Json;
-using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace FurtherAgent.Mobile;
@@ -38,12 +36,30 @@ public sealed record AppUpdate(string Version, int VersionCode, string Url, stri
         }
         return Parse(System.Text.Encoding.UTF8.GetString(buffer.ToArray()));
     }
-    public async Task DownloadAsync(HttpClient http, string destination, IProgress<double>? progress, CancellationToken ct)
+    public async Task<bool> MatchesAsync(string path, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        return File.Exists(path) && new FileInfo(path).Length == Size &&
+            (await AppDelta.HashAsync(path, ct)).Equals(Sha256, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public void ValidatePackage(string installedPackage, string? package, long versionCode, string? version,
+        IReadOnlyCollection<string> installedSigners, IReadOnlyCollection<string> candidateSigners)
+    {
+        if (string.IsNullOrWhiteSpace(installedPackage) || package != installedPackage)
+            throw new InvalidDataException("安装包与当前应用不匹配。请检查普通版和 Lite 版是否选对了更新地址。");
+        if (versionCode != VersionCode || version != Version)
+            throw new InvalidDataException("安装包版本与更新清单不一致，请重新检查更新。");
+        if (installedSigners.Count == 0 || installedSigners.Any(string.IsNullOrWhiteSpace) ||
+            !installedSigners.ToHashSet(StringComparer.Ordinal).SetEquals(candidateSigners))
+            throw new InvalidDataException("安装包签名与已安装版本不一致。请使用原签名打包，卸载应用会丢失本地连接和草稿。");
+    }
+    public async Task DownloadAsync(HttpClient http, string destination, IProgress<double>? progress, CancellationToken ct,
+        TimeSpan? idleTimeout = null)
     {
         string part = destination + "." + Sha256.ToLowerInvariant() + ".part";
         ct.ThrowIfCancellationRequested();
-        if (File.Exists(destination) && new FileInfo(destination).Length == Size &&
-            (await AppDelta.HashAsync(destination, ct)).Equals(Sha256, StringComparison.OrdinalIgnoreCase))
+        if (await MatchesAsync(destination, ct))
         { progress?.Report(1); return; }
         long offset = File.Exists(part) ? new FileInfo(part).Length : 0;
         if (offset >= Size)
@@ -52,11 +68,27 @@ public sealed record AppUpdate(string Version, int VersionCode, string Url, stri
             { File.Move(part, destination, true); progress?.Report(1); return; }
             File.Delete(part); offset = 0;
         }
-        try
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var timeout = idleTimeout ?? TimeSpan.FromMinutes(2);
+        async Task<HttpResponseMessage> RequestAsync(long start)
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, Https(Url));
-            if (offset > 0) request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(offset, null);
-            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (start > 0) request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(start, null);
+            idle.CancelAfter(timeout);
+            return await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, idle.Token).ConfigureAwait(false);
+        }
+        try
+        {
+            var download = await RequestAsync(offset).ConfigureAwait(false);
+            // Some caches explicitly reject ranges. Retry once without a Range
+            // header instead of getting stuck on the same partial file forever.
+            if (offset > 0 && download.StatusCode == System.Net.HttpStatusCode.RequestedRangeNotSatisfiable)
+            {
+                download.Dispose();
+                offset = 0;
+                download = await RequestAsync(0).ConfigureAwait(false);
+            }
+            using var response = download;
             response.EnsureSuccessStatusCode();
             _ = Https(response.RequestMessage!.RequestUri!.AbsoluteUri);
             if (response.StatusCode == System.Net.HttpStatusCode.OK) offset = 0;
@@ -65,17 +97,26 @@ public sealed record AppUpdate(string Version, int VersionCode, string Url, stri
                 || response.Content.Headers.ContentRange?.To != Size - 1)
                 throw new InvalidDataException("更新源返回的续传范围无效。");
             if (response.Content.Headers.ContentLength is long length && length != Size - offset) throw new InvalidDataException("安装包大小与版本信息不一致。");
-            await using (var input = await response.Content.ReadAsStreamAsync(ct))
+            idle.CancelAfter(timeout);
+            await using (var input = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false))
             await using (var output = new FileStream(part, offset == 0 ? FileMode.Create : FileMode.Append, FileAccess.Write, FileShare.None, 131072, true))
             {
                 byte[] bytes = new byte[131072]; long total = offset; int count;
-                while ((count = await input.ReadAsync(bytes, ct)) > 0)
+                long lastReport = 0;
+                while ((count = await input.ReadAsync(bytes, idle.Token).ConfigureAwait(false)) > 0)
                 {
+                    idle.CancelAfter(timeout);
                     total += count;
                     if (total > Size) throw new InvalidDataException("安装包超出预期大小。");
-                    await output.WriteAsync(bytes.AsMemory(0, count), ct);
-                    progress?.Report((double)total / Size);
+                    await output.WriteAsync(bytes.AsMemory(0, count), ct).ConfigureAwait(false);
+                    long now = Environment.TickCount64;
+                    if (total == Size || lastReport == 0 || now - lastReport >= 150)
+                    {
+                        progress?.Report((double)total / Size);
+                        lastReport = now;
+                    }
                 }
+                idle.CancelAfter(Timeout.InfiniteTimeSpan);
                 if (total != Size) throw new IOException("下载中断，下次更新将继续下载。");
             }
             if (!(await AppDelta.HashAsync(part, ct)).Equals(Sha256, StringComparison.OrdinalIgnoreCase))
@@ -83,6 +124,8 @@ public sealed record AppUpdate(string Version, int VersionCode, string Url, stri
             ct.ThrowIfCancellationRequested();
             File.Move(part, destination, true);
         }
+        catch (OperationCanceledException) when (idle.IsCancellationRequested && !ct.IsCancellationRequested)
+        { throw new TimeoutException("下载长时间没有进展，请检查网络。重试时会尝试续传。"); }
         catch (InvalidDataException) { if (File.Exists(part)) File.Delete(part); throw; }
     }
 }

@@ -14,7 +14,7 @@ internal sealed class SpeechSettingsPage : ContentPage
         var status = Ui.Text("", 12);
         var stack = new VerticalStackLayout { Padding = 24, Spacing = 18, Children = {
             Ui.Text("实时语音输入", 25, true),
-            Ui.Text("使用阿里云百炼 · Fun-ASR（北京）。说话时逐步出字，点击结束后可编辑再发送。单次最长 3 分钟。"),
+            Ui.Text("使用阿里云百炼 · Fun-ASR（北京）。按住说话，松手保留文字，下拉放弃。编辑后请手动发送。单次最长 3 分钟。"),
             Ui.Text("录音会直接发送到阿里云识别，按录音时长计费。手机不保存录音，密钥仅保存于本机安全存储。"),
             Ui.Text("API Key", 12, true), key, Ui.Text("业务空间", 12, true), workspace,
             Ui.Text("默认使用北京公共接入地址；填写业务空间 ID 可使用专属接入地址。密钥须属于北京地域并有 Fun-ASR 调用权限。", 12),
@@ -27,7 +27,7 @@ internal sealed class SpeechSettingsPage : ContentPage
                     if (value.Any(char.IsWhiteSpace)) throw new InvalidOperationException("API Key 不能包含空白字符。");
                     if (value.Length > 0) await SecureStorage.SetAsync(KeyName, value);
                     Preferences.Set(WorkspaceName, workspace.Text?.Trim() ?? ""); key.Text = "";
-                    status.Text = "已保存。返回会话点击语音即可开始。";
+                    status.Text = "已保存。返回会话按住语音按钮即可开始。";
                 } catch { status.Text = "保存失败，请检查密钥和业务空间 ID 后重试。"; }
             }, true),
             Ui.Button("删除语音密钥", async () => {

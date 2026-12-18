@@ -11,8 +11,8 @@ internal static class ConnectionRuntime
     public static DeviceConnectionPool<MobileSession> Connections { get; } = new();
     public static event Action? Changed;
     private static readonly SemaphoreSlim operations = new(1, 1);
-    public static MobileSession NewSession() => new(action => MainThread.BeginInvokeOnMainThread(action),
-        new HistoryCache(Path.Combine(FileSystem.AppDataDirectory, "history-cache-v1"))) { RequireDedicatedChat = App.Lite };
+    private static readonly HistoryCache History = new(Path.Combine(FileSystem.AppDataDirectory, "history-cache-v1"));
+    public static MobileSession NewSession() => new(action => MainThread.BeginInvokeOnMainThread(action), History) { RequireDedicatedChat = App.Lite };
 
     private static Task<MobileSession> OpenCoreAsync(string profileServer, string code) => Connections.OpenAsync(profileServer, code, async () =>
     {
@@ -29,8 +29,7 @@ internal static class ConnectionRuntime
             if (App.Lite)
             {
                 string path = Preferences.Get("lite-workspace." + id, "");
-                var last = added.Sessions.FirstOrDefault(s => s.Cwd == path) ?? added.Sessions.FirstOrDefault();
-                if (last is not null) await added.SelectAsync(last.Id);
+                await added.RestoreLiteWorkspaceAsync(path);
             }
         }
         catch { await added.DisposeAsync(); throw; }
@@ -81,7 +80,13 @@ internal static class ConnectionRuntime
         finally { operations.Release(); Changed?.Invoke(); }
     }
 
-    public static async Task RestoreAsync()
+    // The foreground page and the connection service can start at the same
+    // time. They must observe the same completed restore before picking a chat.
+    private static Task? restoring;
+    public static Task RestoreAsync() => restoring is { IsCompleted: false } pending
+        ? pending : restoring = RestoreCoreAsync();
+
+    private static async Task RestoreCoreAsync()
     {
         if (!await operations.WaitAsync(0)) return;
         try

@@ -14,7 +14,15 @@ internal static class MobileChecks
         await mobile.ConnectAsync(url, host.Lease!.Code);
         check(mobile.Connected && mobile.Sessions.Count == 2, "mobile pairs and lists sessions through real relay");
         await mobile.SelectAsync("one");
-        check(mobile.View?.Id == "one", "mobile opens remote session");
+        check(mobile.View?.Id == "one" && mobile.HasConfirmedSelection, "mobile opens remote session");
+        var lite = new AgentInfo("codex", "Lite", true, "", DedicatedChat: true);
+        var problem = mobile.View! with { Status = "error", StatusDetail = "401 Unauthorized Bearer private" };
+        var notice = SessionNotice.For(problem, lite);
+        check(notice?.Summary.Contains("登录") == true && notice.Detail.Contains("授权码") && !notice.Detail.Contains("private"),
+            "legacy Lite authentication failure explains how to recover without echoing credentials");
+        check(SessionNotice.For(problem with { Status = "idle" }, lite) is null &&
+            SessionNotice.For(problem with { Status = "active", StatusDetail = "正在重试，第 2 次" }, lite)?.Summary.Contains("重试") == true,
+            "mobile status notice distinguishes a retry from a recovered task");
         await mobile.GetSettingsAsync();
         check(mobile.Settings?.ReasoningEffort == "high", "composer gets actual remote model and reasoning settings");
         await mobile.ConfigureAsync("other", "fixture", "default", "low");
@@ -23,6 +31,23 @@ internal static class MobileChecks
         await mobile.ResumeAsync();
         check(mobile.Connected && mobile.View?.Id == "one" && adapter.Sends == 0,
             "foreground resume retains selected session without submitting a message");
+        var pick = Path.Combine(filesRoot, "picked.txt");
+        await File.WriteAllTextAsync(pick, "picked in Android");
+        adapter.HoldNextAttach = true;
+        var resume = mobile.ResumeAsync();
+        await adapter.Attaching.Task.WaitAsync(TimeSpan.FromSeconds(8));
+        var upload = mobile.UploadAsync(pick, new Progress<FileProgress>());
+        check(!upload.IsCompleted, "picker upload waits for the foreground attach");
+        using (var stop = new CancellationTokenSource())
+        {
+            var cancelled = mobile.UploadAsync(pick, new Progress<FileProgress>(), stop.Token);
+            stop.Cancel();
+            try { await cancelled; } catch (OperationCanceledException) { }
+            check(cancelled.IsCanceled, "user can cancel before foreground attach completes");
+        }
+        adapter.ResumeAttach.TrySetResult();
+        await resume;
+        check((await upload).Name == "picked.txt" && mobile.View?.Id == "one", "picker upload resumes to its original conversation");
         var running = mobile.View! with { Prompts = [] };
         check(AgentIndicator.From(false, false, running) is { Label: "已断连", Color: "#DC2626" }
             && AgentIndicator.From(false, true, running).Label == "连接中", "connection state overrides stale executing snapshot");
@@ -41,6 +66,9 @@ internal static class MobileChecks
             File.Delete(output);
             check((await mobile.ListOutputFilesAsync()).Count == 0, "mobile file refresh removes stale outputs");
         }
+        try { await mobile.SendAsync("too many", Enumerable.Repeat("file", 21).ToList()); }
+        catch (ArgumentException) { }
+        check(!mobile.SendUncertain && adapter.Sends == 0, "attachment count errors are local and never lock the next send");
         await mobile.SendAsync("手机中文 🚀", []);
         for (int i = 0; i < 50 && mobile.View?.Messages.Any(m => m.Text.StartsWith("手机中文 🚀", StringComparison.Ordinal)) != true; i++) await Task.Delay(100);
         check(adapter.Sends == 1 && mobile.View?.Messages.Any(m => m.Text.StartsWith("手机中文 🚀", StringComparison.Ordinal)) == true, "mobile receives real relay incremental update after send");
@@ -48,7 +76,7 @@ internal static class MobileChecks
         check(mobile.View?.Id == "one" && mobile.View.Messages.All(m => m.Text != "must not appear"), "mobile ignores updates from unselected session");
         bool rejected = false;
         try { await mobile.SelectAsync("locked"); } catch { rejected = true; }
-        check(rejected && mobile.View?.Id == "one", "rejected mobile switch preserves previous selection");
+        check(rejected && mobile.View?.Id == "one" && mobile.HasConfirmedSelection, "rejected mobile switch preserves previous selection");
         check(mobile.Settings?.Model == "other", "rejected session switch preserves current model settings");
         adapter.FailAfterAccept = true;
         try { await mobile.SendAsync("accepted but lost response", []); } catch { }
@@ -75,9 +103,14 @@ internal static class MobileChecks
         bool invalidPrompt = false;
         try { await mobile.RespondAsync("stale", "accept"); } catch { invalidPrompt = true; }
         check(invalidPrompt && adapter.Decisions == 1, "mobile rejects stale approval ID");
-        await mobile.CreateAsync(); check(mobile.View?.Id == "created", "mobile creates and attaches supported session");
+        adapter.FailFirstCreatedAttach = true;
+        try { await mobile.CreateAsync(); } catch (IOException) { }
+        check(adapter.Creates == 1 && mobile.View?.Id == "one", "open failure after creation preserves previous mobile draft context");
+        await mobile.CreateAsync(); check(mobile.View?.Id == "created" && adapter.Creates == 1, "mobile retries attach without creating a second session");
         check(mobile.Settings is null, "new session never inherits prior session reasoning label");
         await mobile.ArchiveAsync(); check(mobile.View is null && adapter.Archives == 1, "mobile archives without deleting history");
+        mobile.ShowLatest();
+        check(mobile.View is null && !mobile.HasConfirmedSelection, "show latest cannot resurrect an archived session");
         await mobile.DisconnectAsync();
         check(!mobile.Connected && mobile.View is null, "mobile explicit disconnect clears active view");
         await mobile.ResumeAsync();
@@ -97,19 +130,33 @@ internal static class MobileChecks
     {
         private string selected = "one";
         private string last = "initial";
-        public int Sends, Stops, Decisions, Archives, Attaches;
-        public bool FailAfterAccept;
+        public int Sends, Stops, Decisions, Archives, Attaches, Creates;
+        public bool FailAfterAccept, FailFirstCreatedAttach;
+        public bool HoldNextAttach;
+        public TaskCompletionSource Attaching = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ResumeAttach = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public AgentInfo Info => new("mobile-test", "Mobile test", true, "isolated fixture", true, true, CanArchive: true);
         public event Action<SessionView>? Changed;
         public event Action<string>? Faulted { add { } remove { } }
         public Task<IReadOnlyList<SessionInfo>> ListAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<SessionInfo>>([new("one", "One", ""), new("locked", "Locked", "")]);
         private SessionView View(string id, string text) => new(id, id, "", "active", "run", [new("工具", "fixture tool", "fixture detail"), new("assistant", text)], [new("approve", "hermes/approval", "Test", "", null)], CanStop: true);
         public void Emit(string id, string text) => Changed?.Invoke(View(id, text));
-        public Task<SessionView> AttachAsync(string id, CancellationToken ct)
-        { if (id == "locked") throw new IOException("running elsewhere"); Attaches++; selected = id; return Task.FromResult(View(id, last)); }
+        public async Task<SessionView> AttachAsync(string id, CancellationToken ct)
+        {
+            if (HoldNextAttach)
+            {
+                HoldNextAttach = false;
+                Attaching.TrySetResult();
+                await ResumeAttach.Task.WaitAsync(ct);
+            }
+            if (id == "created" && FailFirstCreatedAttach) { FailFirstCreatedAttach = false; throw new IOException("not yet ready"); }
+            if (id == "locked") throw new IOException("running elsewhere");
+            Attaches++; selected = id; return View(id, last);
+        }
         public Task SendAsync(string text, CancellationToken ct)
         { Sends++; last = text; Emit(selected, text); if (FailAfterAccept) throw new IOException("simulated lost acknowledgement"); return Task.CompletedTask; }
-        public Task<SessionInfo> CreateAsync(string id, string title, CancellationToken ct) => Task.FromResult(new SessionInfo("created", title, ""));
+        public Task<SessionInfo> CreateAsync(string id, string title, CancellationToken ct)
+        { Creates++; return Task.FromResult(new SessionInfo("created", title, "")); }
         public Task InterruptAsync(CancellationToken ct) { Stops++; return Task.CompletedTask; }
         public Task RespondAsync(string requestId, string decision, JsonNode? response, CancellationToken ct) { Decisions++; return Task.CompletedTask; }
         public Task ArchiveAsync(string id, bool archived, CancellationToken ct) { Archives++; return Task.CompletedTask; }

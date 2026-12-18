@@ -19,6 +19,11 @@ internal static class ImagePreviewChecks
         check(html.Contains("data-attachment='outbox/other.png'"), "Unreferenced output images remain automatically visible");
         check(System.Text.RegularExpressions.Regex.Matches(html, "data-attachment='outbox/gate-flow-after-draining.png'").Count == 1, "Gallery does not duplicate the inline image");
         check(html.Contains("href='attachment:outbox%2Fgate-flow-after-draining.png'"), "Image opens the exact attachment ID");
+        var files = new List<RemoteFile>();
+        var repeated = Transcript.Render(view with { Messages = [.. view.Messages, .. view.Messages] }, inlineImages: files);
+        check(files.SequenceEqual([image, second]) && repeated.Contains("10 B · 下载") &&
+            System.Text.RegularExpressions.Regex.Matches(repeated, "data-attachment='outbox/gate-flow-after-draining.png'").Count == 2,
+            "repeated references render in place, requesting each thumbnail once, with accurate byte units");
         CheckProjectImage(check);
         CheckLocalFileLinks(check);
     }

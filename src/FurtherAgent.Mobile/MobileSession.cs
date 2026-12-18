@@ -9,7 +9,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     private string cacheScope = "";
     private bool paging, readingOlder;
     private string? selecting;
-    private SessionView? selectingUpdate;
+    private SessionView? selectingUpdate, previousUpdate;
     private SessionView? latest;
     public bool HasOlder => View?.History?.Start > 0;
     public bool ReadingOlder => readingOlder;
@@ -35,7 +35,11 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
         try { paging = await OperationGroups.NegotiateAsync(peer); }
         catch (IOException) { /* Older hosts still work with a bounded local view. */ }
     }
-    public Task ClearCacheAsync() => cache?.ClearAsync() ?? Task.CompletedTask;
+    public Task ClearCacheAsync() => Run(async () =>
+    {
+        if (cache is not null) await cache.ClearAsync();
+        Status = "会话缓存已清理，草稿和已保存的文件不受影响。";
+    });
     public void ShowLatest() { if (latest is not null) { View = latest; readingOlder = false; Notify(); } }
     public Task LoadOlderAsync() => Run(async () =>
     {
@@ -54,7 +58,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
         });
         if (View?.Id != view.Id || latest?.History?.Revision != h.Revision) { ShowLatest(); return; }
         readingOlder = true;
-        View = view with { Messages = OperationGroups.TakeConversations(page.Messages.Concat(view.Messages), 32), History = h with { Start = page.Start } };
+        View = View with { Messages = OperationGroups.TakeConversations(page.Messages.Concat(view.Messages), 32), History = h with { Start = page.Start } };
     });
     private RegistryClient? registry;
     private RemoteDevice? remote;
@@ -63,7 +67,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     private long generation;
     private string? selected;
     public bool RequireDedicatedChat { get; init; }
-    private string? pendingCreate;
+    private (string Path, string Id, SessionInfo? Created)? pendingCreate;
     private (string Path, bool Reset, string Id)? pendingLite;
 
     private void ValidateAgent(AgentInfo? agent)
@@ -88,6 +92,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     public bool HasConnection => remote is not null;
     public AgentIndicator Indicator => AgentIndicator.From(Connected, Connecting, View);
     public bool Busy { get; private set; }
+    public bool HasConfirmedSelection => selected is not null && View?.Id == selected;
     public bool CanConfigure => View is { } view && (view.CanConfigure ?? Agent?.CanConfigure) == true;
     public bool SendUncertain => View is { } view && uncertainSends.Contains((cacheScope, view.Id));
     public string Heartbeat => heartbeat is null ? Status : $"中继 {heartbeat.Relay.State} · 设备 {heartbeat.Host.State}";
@@ -101,18 +106,22 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     public RpcPeer? ImagePeer(string sessionId) =>
         selecting is null && selected == sessionId && remote is { IsConnected: true } owner ? owner.Peer : null;
 
-    private async Task Run(Func<Task> action)
+    private async Task Run(Func<Task> action, CancellationToken? waitForSlot = null)
     {
-        if (!await operation.WaitAsync(0)) throw new IOException("上一项操作仍在等待确认。");
-        Busy = true; Notify();
-        try { await action(); }
+        if (waitForSlot is { } ct)
+        {
+            if (!await operation.WaitAsync(TimeSpan.FromSeconds(30), ct)) throw new IOException("等待会话同步超时，文件尚未上传。");
+        }
+        else if (!await operation.WaitAsync(0)) throw new IOException("上一项操作仍在等待确认。");
+        Busy = true;
+        try { Notify(); await action(); }
         finally { Busy = false; operation.Release(); Notify(); }
     }
 
     public Task ConnectAsync(string url, string code, string? profileServer = null) => Run(async () =>
     {
         await CloseConnectionAsync();
-        selected = null; View = null; Settings = null; Agent = null; Sessions = []; Workspaces = []; pendingCreate = null;
+        selected = null; View = null; Settings = null; Agent = null; Sessions = []; Workspaces = []; pendingCreate = null; pendingLite = null;
         latest = null; readingOlder = false;
         cacheScope = (profileServer ?? url).TrimEnd('/').ToLowerInvariant() + "\n" + code.Replace("-", "").Trim().ToUpperInvariant();
         if (string.IsNullOrWhiteSpace(code)) throw new ArgumentException("请输入远端显示的授权码。");
@@ -141,6 +150,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
             {
                 if (remote != owner) return;
                 if (incoming.Id == selecting) selectingUpdate = incoming;
+                else if (selecting is not null && incoming.Id == selected) previousUpdate = incoming;
                 else if (selecting is null && incoming.Id == selected) { Accept(incoming); Notify(); }
             });
         };
@@ -172,26 +182,28 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
         try
         {
             if (remote != owner || !Connected) return;
-            var id = selected; long revision = generation;
+            Busy = true; Status = "正在恢复会话…"; Notify();
+            var id = selected;
             await NegotiateAsync(owner.Peer);
             var agent = Json.Read<AgentInfo[]>(await owner.Peer.CallAsync("agents", null)).FirstOrDefault(a => a.Available);
             ValidateAgent(agent);
             var sessions = Sorted(await owner.Peer.CallAsync("sessions", null));
-            SessionView? view = id is null ? null : Json.Read<SessionView>(await SessionHistory.ReadAsync(owner.Peer, "attach", new { id }));
-            if (remote != owner || revision != generation) return;
-            Agent = agent; Sessions = sessions; if (view is not null) Accept(view, true); Status = "已恢复连接 · " + owner.ConnectionKind + " · 未重发任何操作";
+            if (remote != owner) return;
+            Agent = agent; Sessions = sessions;
+            if (id is not null) await AttachCoreAsync(id, reset: false);
+            Status = "已恢复连接 · " + owner.ConnectionKind + " · 未重发任何操作";
             await RefreshWorkspaceListAsync();
             await RefreshFilesCoreAsync();
         }
         catch (Exception ex) { if (remote == owner) Status = "恢复读取失败：" + ex.Message; }
-        finally { operation.Release(); Notify(); }
+        finally { Busy = false; operation.Release(); Notify(); }
     }
 
     public Task RefreshAsync() => Run(async () =>
     {
         Sessions = Sorted(await Peer.CallAsync("sessions", null));
         await RefreshWorkspaceListAsync();
-        if (selected is { } id) Accept(Json.Read<SessionView>(await SessionHistory.ReadAsync(Peer, "attach", new { id })), true);
+        if (selected is { } id) await AttachCoreAsync(id);
         await RefreshFilesCoreAsync();
     });
 
@@ -207,11 +219,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
         try
         {
             if (remote != owner || !owner.IsConnected) return;
-            if (selected is { } id)
-            {
-                var view = Json.Read<SessionView>(await SessionHistory.ReadAsync(owner.Peer, "attach", new { id }));
-                if (remote == owner && selected == id) Accept(view);
-            }
+            if (selected is { } id) await AttachCoreAsync(id, reset: false);
         }
         catch (Exception ex) { if (remote == owner) Status = "恢复读取中：" + ex.Message; }
         finally { Busy = false; operation.Release(); Notify(); }
@@ -219,23 +227,41 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
 
     public Task SelectAsync(string id) => Run(async () =>
     {
+        await AttachCoreAsync(id, previewCache: true);
+        await RefreshFilesCoreAsync();
+    });
+
+    // Notifications can arrive between the attach reply and its UI continuation.
+    // Retain both sides until the new selection has been confirmed.
+    private async Task AttachCoreAsync(string id, bool reset = true, bool previewCache = false)
+    {
         long revision = ++generation;
-        // Preserve the old selection when a backend refuses switching during a running task.
-        var oldView = View; selecting = id;
+        var oldView = View;
+        string oldStatus = Status;
+        selecting = id;
         try
         {
-            var saved = cache is null ? null : await cache.ReadLatestAsync(cacheScope, id);
+            var saved = !previewCache || selected == id || cache is null ? null : await cache.ReadLatestAsync(cacheScope, id);
             if (saved is not null && saved.Id == id)
-            { View = saved with { CanSend = false, CanStop = false, Prompts = [] }; Status = "显示本地缓存 · 正在同步最新状态…"; Notify(); }
+            { View = saved; Status = "显示本地缓存 · 正在同步最新状态…"; Notify(); }
             var view = Json.Read<SessionView>(await SessionHistory.ReadAsync(Peer, "attach", new { id }));
-            if (revision != generation) return;
-            selected = id; Settings = null; Accept(selectingUpdate ?? view, true); Status = "已同步最新记录";
-            selecting = null; selectingUpdate = null;
-            await RefreshFilesCoreAsync();
+            if (revision != generation) throw new IOException("连接已变更，请重新选择会话。");
+            if (view.Id != id) throw new IOException("收到的会话与所选会话不符，请重新连接。");
+            if (selected != id) Settings = null;
+            selected = id;
+            Accept(selectingUpdate ?? view, reset);
+            if (pendingCreate?.Created?.Id == id) pendingCreate = null;
+            if (reset) Status = "已同步最新记录";
         }
-        catch { View = oldView; throw; }
-        finally { selecting = null; selectingUpdate = null; }
-    });
+        catch
+        {
+            View = oldView;
+            if (previousUpdate is not null) Accept(previousUpdate);
+            if (Status.StartsWith("显示本地缓存", StringComparison.Ordinal)) Status = oldStatus;
+            throw;
+        }
+        finally { selecting = null; selectingUpdate = previousUpdate = null; }
+    }
 
     public Task RefreshWorkspacesAsync() => Run(() => RefreshWorkspaceListAsync(required: true));
 
@@ -246,39 +272,62 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
             Workspaces = Agent?.CanWorkspaces == true
                 ? Json.Read<WorkspaceInfo[]>(await Peer.CallAsync("workspaces/list", null)) : [];
         }
-        catch (IOException) when (!required) { /* A workspace lookup must not prevent opening the session list. */ }
+        catch (Exception ex) when (!required && ex is IOException or TimeoutException) { /* Workspace lookup is optional. */ }
+    }
+
+    public async Task RestoreLiteWorkspaceAsync(string path)
+    {
+        if (Agent?.DedicatedChat != true) return;
+        var last = path.Length == 0 ? Sessions.FirstOrDefault() : Sessions.FirstOrDefault(s => s.Cwd == path);
+        if (last is null)
+        {
+            if (path.Length > 0) Status = "上次的工作区无法恢复，请重新选择。";
+            return;
+        }
+        try { await SelectAsync(last.Id); }
+        catch (Exception ex) when (Connected && ex is IOException or TimeoutException)
+        {
+            // A stale workspace must not prevent pairing or choosing another one.
+            Status = "上次的对话无法打开，请重新选择工作区。";
+        }
     }
 
     public Task OpenLiteAsync(string cwd, bool reset = false) => Run(async () =>
     {
         if (Agent?.DedicatedChat != true) throw new IOException("未连接 Lite 接入端。");
         if (string.IsNullOrWhiteSpace(cwd)) throw new ArgumentException("请选择工作区。");
-        if (reset && (View is null || View.Cwd != cwd || View.CanStop == true || View.Status == "active" || View.Prompts.Count != 0 || SendUncertain))
+        if (reset && (View is null || View.Cwd != cwd || !CodexRecovery.CanReplaceLiteChat(View) || SendUncertain))
             throw new IOException("请先完成当前任务或处理待确认操作。");
         if (pendingLite is not { } pending || pending.Path != cwd || pending.Reset != reset)
             pendingLite = (cwd, reset, Guid.NewGuid().ToString("N"));
         var created = Json.Read<SessionInfo>(await Peer.CallAsync("create",
             new { id = pendingLite.Value.Id, title = reset ? "lite:reset" : "lite:open", cwd },
             responseTimeout: TimeSpan.FromMinutes(1)));
-        var view = Json.Read<SessionView>(await SessionHistory.ReadAsync(Peer, "attach", new { id = created.Id }));
+        if (reset && selected != created.Id && View is { } previous)
+        {
+            // A successful reset retires this view even if opening the replacement
+            // fails. Keep its draft visible and allow reopening the workspace.
+            View = latest = previous with { Status = "readOnly", StatusDetail = "对话已更新，请重新选择工作区。", CanSend = false,
+                CanConfigure = false, CanStop = false, Prompts = [] };
+            Settings = null;
+        }
+        await AttachCoreAsync(created.Id);
         pendingLite = null;
-        ++generation;
-        selected = created.Id;
-        Settings = null;
-        Accept(view, true);
-        Sessions = Sorted(await Peer.CallAsync("sessions", null));
+        Sessions = Sessions.Where(s => s.Cwd != created.Cwd && s.Id != created.Id).Prepend(created).ToArray();
         await RefreshFilesCoreAsync();
     });
 
     public Task CreateAsync(string cwd = "") => Run(async () =>
     {
         if (Agent?.CanCreate != true) throw new NotSupportedException("此 Agent 请先在电脑端新建会话。");
-        pendingCreate ??= Guid.NewGuid().ToString("N");
-        var created = Json.Read<SessionInfo>(await Peer.CallAsync("create", new { id = pendingCreate, title = "手机新会话", cwd }));
-        pendingCreate = null;
-        var view = Json.Read<SessionView>(await SessionHistory.ReadAsync(Peer, "attach", new { id = created.Id }));
-        ++generation; selected = created.Id; Accept(view, true);
-        Sessions = Sorted(await Peer.CallAsync("sessions", null));
+        if (pendingCreate is not { } pending || pending.Path != cwd)
+            pendingCreate = (cwd, Guid.NewGuid().ToString("N"), null);
+        var request = pendingCreate.Value;
+        var created = request.Created ?? Json.Read<SessionInfo>(await Peer.CallAsync("create", new { id = request.Id, title = "手机新会话", cwd }));
+        pendingCreate = (cwd, request.Id, created);
+        Sessions = Sessions.Where(s => s.Id != created.Id).Prepend(created).ToArray();
+        await AttachCoreAsync(created.Id);
+        await RefreshFilesCoreAsync();
     });
 
     public Task SendAsync(string text, IReadOnlyList<string> fileIds) => Run(async () =>
@@ -287,6 +336,8 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
         if (View is not { CanSend: true } view) throw new IOException("当前会话暂不可发送。");
         if (string.IsNullOrWhiteSpace(text) && fileIds.Count == 0) throw new ArgumentException("请输入内容或添加文件。");
         if (text.Length > 100000) throw new ArgumentException("消息过长。");
+        if (fileIds.Count > FileTransferStore.MaxAttachments)
+            throw new ArgumentException($"每条消息最多附加 {FileTransferStore.MaxAttachments} 个文件，请移除部分附件。");
         if (Agent?.CanFiles != true && fileIds.Count > 0) throw new NotSupportedException("此 Agent 不支持文件。");
         var peer = Peer;
         try
@@ -295,7 +346,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
             if (Agent?.CanFiles == true) await new FileTransferClient(peer).SendAsync(view.Id,
                 string.IsNullOrWhiteSpace(text) ? "请查看所附文件。" : text, fileIds, responseTimeout: TimeSpan.FromMinutes(3));
             else
-                await peer.CallAsync("send", new { text }, responseTimeout: TimeSpan.FromMinutes(3));
+                await peer.CallAsync("send", new { session = view.Id, text }, responseTimeout: TimeSpan.FromMinutes(3));
             Status = view.CanSteer == false ? "消息已进入远端队列" : "已收到提交确认 · 等待 Agent 输出";
         }
         catch
@@ -309,23 +360,29 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     public Task StopAsync() => Run(async () =>
     {
         if (View?.CanStop != true) throw new IOException("当前运行不可从此端停止。");
-        await Peer.CallAsync("interrupt", null); Status = "已提交停止请求";
+        await Peer.CallAsync("interrupt", new { session = selected }); Status = "已提交停止请求";
     });
 
     public Task RespondAsync(string id, string decision, JsonNode? response = null) => Run(async () =>
     {
         if (View?.Prompts.Any(p => p.Id == id) != true) throw new IOException("该确认已失效，请刷新。");
-        await Peer.CallAsync("respond", new { id, decision, response });
+        await Peer.CallAsync("respond", new { session = selected, id, decision, response });
     });
 
-    public async Task<RemoteFile> UploadAsync(string path, IProgress<FileProgress> progress)
+    public async Task<RemoteFile> UploadAsync(string path, IProgress<FileProgress> progress, CancellationToken ct = default)
     {
+        // Returning from the Android picker also resumes the activity. Wait for
+        // that read-only attach, never redirect the upload to a different chat.
+        var owner = remote;
+        string? target = selected;
         RemoteFile? uploaded = null;
         await Run(async () =>
         {
-            if (Agent?.CanFiles != true || View is null) throw new IOException("请先打开支持附件的会话。");
-            uploaded = await new FileTransferClient(Peer).UploadAsync(View.Id, path, progress);
-        });
+            if (owner is null || remote != owner || target is null || target != selected || View?.Id != target)
+                throw new IOException("会话已变更，文件尚未上传。请重新选择文件。");
+            if (Agent?.CanFiles != true || View.Status == "readOnly") throw new IOException("请先打开支持附件的会话。");
+            uploaded = await new FileTransferClient(Peer).UploadAsync(target, path, progress, ct);
+        }, ct);
         return uploaded!;
     }
 
@@ -381,7 +438,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     public Task DownloadAsync(RemoteFile file, string destination, IProgress<FileProgress> progress, CancellationToken ct = default) => Run(async () =>
     {
         if (View is null) throw new IOException("请先打开会话。");
-        await new FileTransferClient(Peer).DownloadAsync(View.Id, file.Id, destination, progress, ct);
+        await new FileTransferClient(Peer).DownloadAsync(View.Id, file, destination, progress, ct);
     });
 
     public Task DownloadPreviewAsync(RemoteFile file, string destination, IProgress<FileProgress> progress, CancellationToken ct = default) => Run(async () =>
@@ -396,7 +453,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
         await Run(async () =>
         {
             if (!CanConfigure) throw new NotSupportedException("此会话暂不提供设置。");
-            Settings = settings = Json.Read<AgentSettings>(await Peer.CallAsync("settings", null, responseTimeout: TimeSpan.FromMinutes(1)));
+            Settings = settings = Json.Read<AgentSettings>(await Peer.CallAsync("settings", new { session = selected }, responseTimeout: TimeSpan.FromMinutes(1)));
         });
         return settings!;
     }
@@ -404,22 +461,28 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     {
         if (!CanConfigure || Settings is { CanChangeModel: false, CanChangeMode: false, CanChangeReasoning: false })
             throw new NotSupportedException("此会话的设置可查看，请在远端修改。");
-        await Peer.CallAsync("configure", new { model, provider, mode, reasoningEffort });
+        await Peer.CallAsync("configure", new { session = selected, model, provider, mode, reasoningEffort });
         if (Settings is { } current) Settings = current with { Model = model, Provider = provider, Mode = mode, ReasoningEffort = reasoningEffort };
     });
     public Task ConfigurePermissionsAsync(string permission) => Run(async () =>
     {
         if (!CanConfigure || Settings?.CanChangePermissions != true) throw new NotSupportedException("当前会话无法从此端修改权限。");
-        await Peer.CallAsync("configure-permissions", new { permission });
+        await Peer.CallAsync("configure-permissions", new { session = selected, permission });
         if (Settings is { } current) Settings = current with { Permission = permission };
     });
     public Task ArchiveAsync() => Run(async () =>
     {
         if (Agent?.CanArchive != true || View is null) throw new NotSupportedException("当前不支持归档。");
         await Peer.CallAsync("archive", new { session = View.Id, archived = true });
-        ++generation; selected = null; View = null; Settings = null;
+        ClearSelection();
         Sessions = Sorted(await Peer.CallAsync("sessions", null));
     });
+
+    private void ClearSelection()
+    {
+        ++generation;
+        selected = null; View = latest = null; Settings = null; readingOlder = false;
+    }
 
     public Task DisconnectAsync() => Run(async () =>
     {

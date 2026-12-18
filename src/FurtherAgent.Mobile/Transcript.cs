@@ -76,10 +76,18 @@ public static class Transcript
             ? $"<a class='attachment-image' href='{E(link)}'><img data-attachment='{E(file.Id)}' data-version='{E(file.Version)}' alt='{label}' width='320' height='240'><span>{label} · 点击打开原图</span></a>"
             : $"<a href='{E(link)}'>{label}</a>";
     }
+    public static string FileSize(long bytes) => bytes switch
+    {
+        < 1024 => $"{bytes} B",
+        < 1024 * 1024 => $"{bytes / 1024d:N1} KiB",
+        _ => $"{bytes / 1048576d:N1} MiB"
+    };
+
     public static string Render(SessionView view, bool hasOlder = false, bool readingOlder = false, int conversationLimit = 32,
         ICollection<RemoteFile>? inlineImages = null)
     {
         var html = new StringBuilder();
+        var renderedImages = new List<RemoteFile>();
         var clickPreviews = new HashSet<string>(StringComparer.Ordinal);
         if (hasOlder) html.Append("<p class='history'><a id='older' href='fa-history://older'>加载更早的记录</a></p>");
         else if (view.Messages.Count > 0) html.Append("<p class='history'>已到已加载历史的开头</p>");
@@ -103,7 +111,7 @@ public static class Transcript
             string text = entry.Text.Length <= 8000 ? entry.Text : entry.Text[..8000] + "\n[长内容显示已截断，可复制原文或在电脑查看]";
             // Large tool output and compaction summaries are plain text, not Markdown trees.
             string content;
-            try { content = kind is "tool" or "reasoning" or "system" || entry.Text.Length > 8000 ? "<pre class='plain'>" + E(text) + "</pre>" : MarkdownHtml(text, view, inlineImages, clickPreviews); }
+            try { content = kind is "tool" or "reasoning" or "system" || entry.Text.Length > 8000 ? "<pre class='plain'>" + E(text) + "</pre>" : MarkdownHtml(text, view, renderedImages, clickPreviews); }
             catch (Exception) { content = "<pre class='plain'>" + E(text) + "</pre>"; }
             bool operation = kind is "tool" or "reasoning" or "system";
             if (operation && !operationGroup)
@@ -125,21 +133,25 @@ public static class Transcript
         var galleryFiles = view.OutputFiles?.Where(f => f.Id.StartsWith("outbox/", StringComparison.Ordinal)).ToArray() ?? [];
         if (galleryFiles.Length > 0)
         {
+            // Avoid copying and scanning the entire transcript for every picture.
+            var displayed = renderedImages.Select(f => f.Id).ToHashSet(StringComparer.Ordinal);
             foreach (var picture in galleryFiles.Where(f => ImageThumbnail.Supported(f.Name) && !ChatFilePreview.RequiresClick(f) && !clickPreviews.Contains(f.Id)))
-                if (!html.ToString().Contains("data-attachment='" + E(picture.Id) + "'", StringComparison.Ordinal))
+                if (displayed.Add(picture.Id))
                 {
                     html.Append(AttachmentHtml(picture));
-                    inlineImages?.Add(picture);
+                    renderedImages.Add(picture);
                 }
             html.Append($"<aside class='files'><details id='session-files'><summary>会话文件 · {galleryFiles.Length} 个</summary><div class='file-list'>");
             foreach (var file in galleryFiles)
                 if (ChatFilePreview.RequiresClick(file) || clickPreviews.Contains(file.Id))
                     html.Append("<p>" + AttachmentHtml(file, true) + "</p>");
                 else
-                    html.Append($"<p><a href='attachment:{Uri.EscapeDataString(file.Name)}'>{E(file.Name)} · {file.Size / 1024d:N0} KB · 下载</a></p>");
+                    html.Append($"<p><a href='attachment:{Uri.EscapeDataString(file.Name)}'>{E(file.Name)} · {FileSize(file.Size)} · 下载</a></p>");
             html.Append("</div></details></aside>");
         }
         if (view.Messages.Count == 0) html.Append("<div class='empty'><b>从这里继续工作</b><p>发送一条消息，远端 Agent 会在原会话中回复。</p></div>");
+        if (inlineImages is not null)
+            foreach (var file in renderedImages.DistinctBy(f => f.Id)) inlineImages.Add(file);
         return html.ToString();
     }
 
@@ -148,17 +160,18 @@ public static class Transcript
 <!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <style>
-:root{color-scheme:light dark;--bg:#fff;--card:#fff;--operations:#f5f6f7;--text:#202428;--muted:#708176;--line:#e0e7df;--user:#e4efe7}*{box-sizing:border-box}body{margin:0;padding:12px 18px 20px;background:var(--bg);color:var(--text);font:16px/1.65 system-ui,sans-serif;overflow-wrap:anywhere}article{margin:0 0 20px}.user{background:var(--user);border-radius:20px;padding:12px 15px;margin-left:28px}.assistant{padding:0;margin:0 0 24px}.copy{width:44px;justify-content:center;vertical-align:middle;font:20px/1 system-ui;text-decoration:none}
+:root{color-scheme:light dark;--bg:#fff;--card:#fff;--operations:#f5f6f7;--text:#202428;--muted:#56685d;--line:#e0e7df;--user:#e4efe7}*{box-sizing:border-box}body{margin:0;padding:12px 18px 20px;background:var(--bg);color:var(--text);font:16px/1.65 system-ui,sans-serif;overflow-wrap:anywhere}article{margin:0 0 20px}.user{background:var(--user);border-radius:20px;padding:12px 15px;margin-left:28px}.assistant{padding:0;margin:0 0 24px}.copy{width:44px;justify-content:center;vertical-align:middle;font:20px/1 system-ui;text-decoration:none}
 .copy::before{content:"";width:12px;height:14px;border:1.6px solid currentColor;border-radius:3px;box-shadow:-4px -4px 0 -2px var(--card),-4px -4px currentColor}
 .user .copy::before{box-shadow:-4px -4px 0 -2px var(--user),-4px -4px currentColor}
 .body{display:contents}
 .body>p:last-child{display:inline}
 .body>p:only-child{margin:0}
 #jump{position:fixed;bottom:10px;left:50%;transform:translateX(-50%);width:44px;height:44px;border-radius:50%;border:1px solid var(--line);color:var(--text);background:var(--card);font-size:22px;box-shadow:0 2px 8px #0002}
-p{margin:8px 0}p:first-child{margin-top:0}p:last-child{margin-bottom:0}h1,h2,h3,h4,h5,h6{font-size:17px;line-height:1.45;margin:14px 0 6px}h1{font-size:18px}.body>:first-child{margin-top:0}ul,ol{margin-block:8px}li+li{margin-top:3px}pre{overflow-x:auto;background:var(--bg);padding:12px;border-radius:9px;font:14px/1.55 monospace;white-space:pre}code{font:14px monospace;background:var(--bg)}table{display:block;overflow-x:auto;border-collapse:collapse;font-size:14px}td,th{border:1px solid var(--line);padding:7px 10px;min-width:70px}blockquote{margin:10px 0;border-left:3px solid #81ad93;padding-left:12px;color:var(--muted)}a{color:#428062}img{max-width:100%}details{margin:10px 0;font-size:13px;color:var(--muted)}.operations{background:var(--operations);border-radius:12px;padding:12px 14px}.operation{border-top:1px solid var(--line);padding:8px 0}summary{min-height:24px;line-height:24px}summary{cursor:pointer}.empty{text-align:center;padding:64px 20px;color:var(--muted)}.empty b{color:var(--text);font-size:20px}ul,ol{padding-left:22px}@media(prefers-color-scheme:dark){:root{--bg:#101c17;--card:#182820;--operations:#182820;--text:#e4ece6;--muted:#a1b4a7;--line:#2b4034;--user:#264637}}
+p{margin:8px 0}p:first-child{margin-top:0}p:last-child{margin-bottom:0}h1,h2,h3,h4,h5,h6{font-size:17px;line-height:1.45;margin:14px 0 6px}h1{font-size:18px}.body>:first-child{margin-top:0}ul,ol{margin-block:8px}li+li{margin-top:3px}pre{overflow-x:auto;background:var(--bg);padding:12px;border-radius:9px;font:14px/1.55 monospace;white-space:pre}code{font:14px monospace;background:var(--bg)}table{display:block;overflow-x:auto;border-collapse:collapse;font-size:14px}td,th{border:1px solid var(--line);padding:7px 10px;min-width:70px}blockquote{margin:10px 0;border-left:3px solid #81ad93;padding-left:12px;color:var(--muted)}a{color:#428062}img{max-width:100%}details{margin:10px 0;font-size:13px;color:var(--muted)}.operations{background:var(--operations);border-radius:12px;padding:12px 14px}.operation{border-top:1px solid var(--line);padding:8px 0}summary{min-height:24px;line-height:24px}summary{cursor:pointer}.empty{text-align:center;padding:64px 20px;color:var(--muted)}.empty b{color:var(--text);font-size:20px}ul,ol{padding-left:22px}
 .attachment-image{display:block;margin:12px 0;max-width:320px}.attachment-image img{display:block;object-fit:contain;border-radius:10px;background:var(--operations)}.attachment-image span{display:block;font-size:12px;color:var(--muted)}
 .attachment-preview{display:inline-flex;align-items:center;min-height:44px;margin:4px 0;padding:6px 12px;border:1px solid var(--line);border-radius:10px;text-decoration:none}
 .file-list{max-height:240px;overflow:auto}.files>details>summary{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.files>details>summary{line-height:44px}.file-list p{margin:0}.file-list a{display:flex;align-items:center;min-height:44px;overflow-wrap:anywhere}
 .history{text-align:center;font-size:12px;color:var(--muted)}pre.plain{white-space:pre-wrap;word-break:break-word}
 :root{--link:#30694f;--code:#f2f5f3}
 #chat{max-width:720px;margin-inline:auto}
@@ -170,7 +183,9 @@ pre,code{background:var(--code)}pre code{font:inherit}pre.plain{font:inherit;bac
 .history a{padding-inline:14px}
 a:active{opacity:.65}
 a:focus-visible,summary:focus-visible{outline:2px solid var(--link);outline-offset:2px}
-@media(prefers-color-scheme:dark){:root{--link:#9fd6b5;--code:#1b2e24}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#101c17;--card:#182820;--operations:#182820;--text:#e4ece6;--muted:#a1b4a7;--line:#2b4034;--user:#264637;--link:#9fd6b5;--code:#1b2e24}
+:root[data-theme=light]{color-scheme:light}
+@media(prefers-color-scheme:dark){:root:not([data-theme]){--bg:#101c17;--card:#182820;--operations:#182820;--text:#e4ece6;--muted:#a1b4a7;--line:#2b4034;--user:#264637;--link:#9fd6b5;--code:#1b2e24}}
 </style></head><body><main id="chat"></main>
 <button id="jump" hidden aria-label="回到最新消息">↓</button>
 <script>
@@ -187,11 +202,15 @@ if(window.ResizeObserver)new ResizeObserver(updateJump).observe(document.getElem
 let armed=false,loading=false,touchY=null;
 const attachmentImages=new Map();
 function setAttachmentImage(id,version,data){
- if(id)attachmentImages.set(JSON.stringify([id,version]),data);
+ const key=id?JSON.stringify([id,version]):null, visible=key?null:new Set();
  for(const image of document.querySelectorAll('img[data-attachment]')){
-  const source=attachmentImages.get(JSON.stringify([image.dataset.attachment,image.dataset.version]));
-  if(source)image.src=source;
+  const item=JSON.stringify([image.dataset.attachment,image.dataset.version]);
+  if(key&&key!==item)continue;
+  if(key)attachmentImages.set(key,data);else visible.add(item);
+  const source=attachmentImages.get(item);
+  if(source&&image.getAttribute('src')!==source)image.src=source;
  }
+ if(visible)for(const old of attachmentImages.keys())if(!visible.has(old))attachmentImages.delete(old);
 }
 function older(){if(!loading&&document.getElementById('older')){loading=true;location.href='fa-history://older';}}
 function headingTowardHistory(towardOlder){armed=towardOlder;if(armed&&scrollY<30)older();}
@@ -210,7 +229,8 @@ function patchNode(current,next){
  if(current.nodeType!==next.nodeType||current.nodeName!==next.nodeName){const replacement=next.cloneNode(true);current.replaceWith(replacement);return replacement;}
  if(current.nodeType===Node.TEXT_NODE){if(current.nodeValue!==next.nodeValue)current.nodeValue=next.nodeValue;return current;}
  if(current.nodeType!==Node.ELEMENT_NODE)return current;
- for(const attr of [...current.attributes])if(!(current.tagName==='DETAILS'&&attr.name==='open')&&!next.hasAttribute(attr.name))current.removeAttribute(attr.name);
+ const sameImage=current.tagName==='IMG'&&current.dataset.attachment&&current.dataset.attachment===next.dataset.attachment&&current.dataset.version===next.dataset.version;
+ for(const attr of [...current.attributes])if(!(current.tagName==='DETAILS'&&attr.name==='open')&&!(sameImage&&attr.name==='src')&&!next.hasAttribute(attr.name))current.removeAttribute(attr.name);
  for(const attr of next.attributes)if(!(current.tagName==='DETAILS'&&attr.name==='open')&&current.getAttribute(attr.name)!==attr.value)current.setAttribute(attr.name,attr.value);
  patchChildren(current,next);return current;
 }
