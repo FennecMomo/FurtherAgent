@@ -557,7 +557,7 @@ internal sealed partial class MiniWindow : Window
                 if (!SessionReady || attachedPeer != peer) throw new IOException("会话连接已更新，请重新发送。");
                 submission = files.SendAsync(sessionId, text, ids, ct, TimeSpan.FromMinutes(3));
             }
-            else submission = peer.CallAsync("send", new { text, delivery = "auto" }, ct, TimeSpan.FromMinutes(3));
+            else submission = peer.CallAsync("send", new { session = sessionId, text, delivery = "auto" }, ct, TimeSpan.FromMinutes(3));
             if (await Task.WhenAny(submission, Task.Delay(TimeSpan.FromSeconds(12), ct)) != submission && !closed)
                 SetStatus("远端确认较慢，仍在等待原请求；请勿重复发送。");
             await submission;

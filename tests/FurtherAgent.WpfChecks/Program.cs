@@ -14,6 +14,14 @@ static class Program
     [STAThread]
     static void Main(string[] args)
     {
+        // A window normally loads saved connections and starts polling mailboxes
+        // in its constructor. UI checks must never use the operator's profile.
+        using var state = new TestProfile();
+        AppContext.SetData("FurtherAgent.DesktopStateDirectory", state.Path);
+        Run(args);
+    }
+    static void Run(string[] args)
+    {
         if (args.Contains("--workspace-groups-checks")) { CheckWorkspaceGroups(); return; }
         if (args.Contains("--image-markdown-checks"))
         {

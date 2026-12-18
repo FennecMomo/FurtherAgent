@@ -83,7 +83,8 @@ internal static class CompactUiChecks
             var link = blocks.OfType<Paragraph>().SelectMany(p => p.Inlines).OfType<Hyperlink>().Single();
             Check(blocks.OfType<Paragraph>().Any(p => p.Inlines.OfType<Bold>().Any()) &&
                 blocks.OfType<Paragraph>().Any(p => p.Tag is "list") &&
-                blocks.OfType<Paragraph>().Any(p => p.FontFamily.Source == "Consolas") &&
+                blocks.OfType<Paragraph>().Any(p => p.FontFamily.Source.Split(',')[0].Trim() == "Consolas" &&
+                    new TextRange(p.ContentStart, p.ContentEnd).Text.Contains("var completed = true;")) &&
                 blocks.OfType<Table>().Single().RowGroups[0].Rows.Count == 2 &&
                 link.NavigateUri.AbsoluteUri == "https://example.test/docs",
                 "mini formats assistant emphasis, task lists, code, tables and links");

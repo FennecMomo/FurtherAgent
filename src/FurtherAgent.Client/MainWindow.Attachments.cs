@@ -57,7 +57,7 @@ public partial class MainWindow
 
     private async Task AttachBitmapAsync(BitmapSource bitmap)
     {
-        if (attachedFiles.Count >= 20) { StatusBar.Text = "每条消息最多 20 个附件。"; return; }
+        if (attachedFiles.Count >= FileTransferStore.MaxAttachments) { StatusBar.Text = $"每条消息最多 {FileTransferStore.MaxAttachments} 个附件。"; return; }
         var connection = remote; string session = current!.Id;
         string path = DesktopAttachmentPaste.NewPngPath();
         preparingAttachment = true;
@@ -86,7 +86,7 @@ public partial class MainWindow
         {
             paths = paths.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             if (paths.Length == 0) throw new IOException("没有可添加的文件。");
-            if (paths.Length + attachedFiles.Count > 20) throw new IOException("每条消息最多 20 个附件。");
+            if (paths.Length + attachedFiles.Count > FileTransferStore.MaxAttachments) throw new IOException($"每条消息最多 {FileTransferStore.MaxAttachments} 个附件。");
             foreach (string path in paths)
             {
                 if (!Path.IsPathFullyQualified(path) || !File.Exists(path)) throw new IOException("只能添加本机文件，文件夹请先压缩。");
@@ -108,7 +108,7 @@ public partial class MainWindow
 
     private void RenderAttachments()
     {
-        AttachmentSummary.Text = attachedFiles.Count == 0 ? "" : $"待发送 · {attachedFiles.Count}/20 个附件（点击发送后提交）";
+        AttachmentSummary.Text = attachedFiles.Count == 0 ? "" : $"待发送 · {attachedFiles.Count}/{FileTransferStore.MaxAttachments} 个附件（点击发送后提交）";
         ClearFilesButton.Visibility = attachedFiles.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         UpdateComposerActions();
         AttachmentPreviews.Children.Clear();

@@ -55,13 +55,71 @@ internal static class ConnectionUiChecks
             Set(window, "actionBusy", false);
             VisualTheme.Apply(window, VisualTheme.Original); VisualTheme.Apply(window, VisualTheme.Codex);
             Require(Find<TextBox>("Composer").Text == "A 的未发送草稿", "theme changes preserve the selected device draft");
-            var content = (FrameworkElement)window.Content;
-            content.Width = 1100; content.Height = 760;
-            content.Measure(new Size(1100, 760)); content.Arrange(new Rect(0, 0, 1100, 760)); content.UpdateLayout();
-            var bitmap = new RenderTargetBitmap(1100, 760, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
-            var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(output))!);
-            using var file = File.Create(output); encoder.Save(file);
+            void Snapshot(string path)
+            {
+                var content = (FrameworkElement)window.Content;
+                content.Width = 1100; content.Height = 760;
+                content.Measure(new Size(1100, 760)); content.Arrange(new Rect(0, 0, 1100, 760)); content.UpdateLayout();
+                var bitmap = new RenderTargetBitmap(1100, 760, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
+                var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+                using var file = File.Create(path); encoder.Save(file);
+            }
+            Snapshot(output);
+
+            void Click(string name)
+            {
+                var button = Find<Button>(name);
+                if (!button.IsEnabled) throw new InvalidOperationException("Button disabled: " + name);
+                button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }
+            string profile = (string)AppContext.GetData("FurtherAgent.DesktopStateDirectory")!;
+            var store = new SavedConnectionStore(Path.Combine(profile, "connection.json"));
+            store.Save(new(RelayEndpoint.LegacyAddress, "AAAA1111", "测试设备甲", true));
+            store.Save(new(RelayEndpoint.Address, "BBBB2222", "测试设备乙", false));
+            Invoke("Settings_Click", window, new RoutedEventArgs());
+            Click("ManageConnectionsButton");
+            var list = Find<ComboBox>("SavedConnectionsList");
+            Require(list.Items.Count == 2 && !Find<Button>("DeleteConnectionButton").IsEnabled,
+                "managing devices leaves saved connections intact and requires a selection");
+            list.SelectedIndex = 0;
+            Find<TextBox>("ConnectionName").Text = "已改名的设备";
+            Click("SaveConnectionButton");
+            Require(list.SelectedItem is SavedConnection { Name: "已改名的设备", AutoConnect: true } && store.List().Count == 2,
+                "renaming a pre-upgrade connection retains its auto-connect flag and selection");
+            list.SelectedItem = list.Items.Cast<SavedConnection>().Single(s => s.Name == "测试设备乙");
+            Click("DeleteConnectionButton");
+            Require(Find<TextBlock>("ConfirmationDevice").Text == "测试设备乙" && !Find<Grid>("MainSurface").IsEnabled,
+                "the confirmation identifies just the selected device and blocks other edits");
+            Snapshot(Path.ChangeExtension(output, "delete.png"));
+            Click("CancelConnectionChange");
+            Require(store.List().Count == 2 && list.SelectedItem is SavedConnection { Name: "测试设备乙" } &&
+                Find<Border>("ConnectOverlay").Visibility == Visibility.Visible, "cancel keeps both profiles and the current selection");
+            Click("DeleteConnectionButton");
+            Click("ConfirmConnectionChange");
+            Require(store.List() is [{ Name: "已改名的设备", AutoConnect: true }] && list.Items.Count == 1 &&
+                ReferenceEquals(Find<ComboBox>("ConnectedDevices").SelectedItem, a),
+                "confirmed deletion preserves the other pairing, its reconnect preference and the active session");
+            Invoke("CloseOverlays");
+            VisualTheme.Apply(window, VisualTheme.Original);
+            using var registry = new RegistryClient(RelayEndpoint.Address);
+            string codex = DeviceIdentity.DefaultPath(registry.ServerIdentity, Environment.MachineName);
+            string dsh = DeviceIdentity.DefaultPath(registry.ServerIdentity, Environment.MachineName + " · DSH 桌面");
+            if (new[] { codex, dsh }.Any(path => Path.GetDirectoryName(path) != Path.Combine(profile, "identities")))
+                throw new InvalidOperationException("Pairing checks require an isolated test profile.");
+            string codexKey = DeviceIdentity.LoadOrCreate(codex), dshKey = DeviceIdentity.LoadOrCreate(dsh);
+            Find<ComboBox>("LocalBackend").SelectedIndex = 1;
+            Find<ScrollViewer>("SettingsPage").ScrollToBottom();
+            Click("ResetPairingButton");
+            Snapshot(Path.ChangeExtension(output, "reset.png"));
+            Require(Find<TextBlock>("ConfirmationDevice").Text.EndsWith(" · DSH 桌面") && DeviceIdentity.LoadOrCreate(dsh) == dshKey,
+                "pairing confirmation names the selected backend before changing its identity");
+            Click("CancelConnectionChange");
+            Require(DeviceIdentity.LoadOrCreate(dsh) == dshKey, "cancel leaves the device pairing unchanged");
+            Click("ResetPairingButton");
+            Click("ConfirmConnectionChange");
+            Require(DeviceIdentity.LoadOrCreate(dsh) != dshKey && DeviceIdentity.LoadOrCreate(codex) == codexKey,
+                "reset before starting sharing rotates only the selected backend's established identity");
         }
         finally
         {

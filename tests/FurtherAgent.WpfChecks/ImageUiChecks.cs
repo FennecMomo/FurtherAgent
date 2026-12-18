@@ -54,7 +54,12 @@ internal static class ImageUiChecks
         try
         {
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(1) };
-            await Eventually(async () => { try { return (await http.GetAsync(url + "/health")).IsSuccessStatusCode; } catch { return false; } });
+            await Eventually(async () =>
+            {
+                if (server.HasExited) throw new InvalidOperationException($"Image fixture relay exited with code {server.ExitCode}.");
+                try { using var response = await http.GetAsync(url + "/health"); return response.IsSuccessStatusCode; }
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException) { return false; }
+            });
             string filesRoot = Path.Combine(fixture, "remote");
             using var store = new FileTransferStore(filesRoot);
             string picture = Path.Combine(store.List("images").Outbox, "远端 图片.png");

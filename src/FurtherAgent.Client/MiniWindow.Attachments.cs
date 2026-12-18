@@ -10,7 +10,7 @@ namespace FurtherAgent.Client;
 
 internal sealed partial class MiniWindow
 {
-    private const int MaxPastedImages = 20;
+    private const int MaxPastedImages = FileTransferStore.MaxAttachments;
     private readonly RowDefinition composerRow = new() { Height = new GridLength(64), MinHeight = 56 };
     private readonly StackPanel imageStrip = new() { Orientation = Orientation.Horizontal };
     private readonly List<PastedImage> pastedImages = [];

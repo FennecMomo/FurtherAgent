@@ -17,7 +17,10 @@ public partial class MainWindow : Window
     private DeviceHost? host;
     private IAgentAdapter? localAdapter;
     private DshBackgroundRuntime? dshBackground;
-    private string localHostName = Environment.MachineName;
+    private string LocalHostName => Environment.MachineName + (LocalBackend.SelectedIndex switch
+    {
+        1 => " · DSH 桌面", 2 => " · DSH 后台", _ => ""
+    });
     private RegistryClient? hostRegistry, remoteRegistry;
     private RemoteDevice? remote;
     private IReadOnlyList<SessionInfo> sessions = [];
@@ -52,7 +55,8 @@ public partial class MainWindow : Window
     private (string Device, string Session)? SelectedSubmissionKey =>
         activeDevice is { } device && selectedId is { } id ? (device.Identity, id) : null;
     private bool SendUncertain => SelectedSubmissionKey is { } key && submissionRecovery.IsUncertain(key);
-    private static string SettingsFile => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FurtherAgent", "settings.json");
+    private static string SettingsFile => Path.Combine(AppContext.GetData("FurtherAgent.DesktopStateDirectory") as string ??
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FurtherAgent"), "settings.json");
     private readonly SavedConnectionStore connectionStore = new(Path.Combine(Path.GetDirectoryName(SettingsFile)!, "connection.json"));
     private readonly string relayAddress;
     public MainWindow() : this(null) { }
@@ -195,15 +199,16 @@ public partial class MainWindow : Window
     }
     private async void Share_Click(object sender, RoutedEventArgs e)
     {
-        ShareButton.IsEnabled = false;
+        if (!ShareButton.IsEnabled) return;
+        ShareButton.IsEnabled = ResetPairingButton.IsEnabled = LocalBackend.IsEnabled = false;
         try
         {
-            if (host is not null) { if (dshBackground is not null) { await dshBackground.DisposeAsync(); dshBackground = null; } await host.DisposeAsync(); host = null; hostRegistry?.Dispose(); await DisposeLocalAdapterAsync(); LocalBackend.IsEnabled = true; LocalCode.Text = "尚未开启共享"; CopyCodeButton.IsEnabled = false; HostStatus.Text = "共享已停止"; ShareButton.Content = "开启共享"; }
+            if (host is not null) await StopSharingAsync();
             else
             {
                 hostRegistry = new RegistryClient(relayAddress);
                 SaveSettings();
-                localHostName = Environment.MachineName;
+                string localHostName = LocalHostName;
                 Func<IAgentAdapter>? adapterFactory = null;
                 if (LocalBackend.SelectedIndex > 0)
                 {
@@ -218,12 +223,15 @@ public partial class MainWindow : Window
                     bool followRestarts = LocalBackend.SelectedIndex == 1;
                     adapterFactory = () => new DshAdapter(descriptor, followRestarts);
                     await dsh.ProbeAsync();
-                    localHostName += LocalBackend.SelectedIndex == 2 ? " · DSH 后台" : " · DSH 桌面";
                 }
-                host = new DeviceHost(hostRegistry, adapterFactory, persistentIdentity: true);
-                host.Status += message => Dispatcher.BeginInvoke(() => HostStatus.Text = message);
-                host.CodeChanged += code => Dispatcher.BeginInvoke(() => { LocalCode.Text = DeviceIdentity.DisplayCode(code); CopyCodeButton.IsEnabled = true; });
-                try { await host.StartAsync(localHostName); LocalBackend.IsEnabled = false; }
+                var started = host = new DeviceHost(hostRegistry, adapterFactory, persistentIdentity: true);
+                host.Status += message => Dispatcher.BeginInvoke(() => { if (host == started) HostStatus.Text = message; });
+                host.CodeChanged += code => Dispatcher.BeginInvoke(() =>
+                {
+                    if (host != started) return;
+                    LocalCode.Text = DeviceIdentity.DisplayCode(code); CopyCodeButton.IsEnabled = true;
+                });
+                try { await host.StartAsync(localHostName); }
                 catch { await host.DisposeAsync(); host = null; throw; }
                 LocalCode.Text = DeviceIdentity.DisplayCode(host.Lease!.Code);
                 CopyCodeButton.IsEnabled = true;
@@ -238,11 +246,18 @@ public partial class MainWindow : Window
                 hostRegistry?.Dispose(); hostRegistry = null;
                 try { await DisposeLocalAdapterAsync(); }
                 catch (Exception cleanup) { Error(new IOException(ex.Message + "；清理状态：" + cleanup.Message)); return; }
-                LocalBackend.IsEnabled = true;
             }
             Error(ex);
         }
-        finally { ShareButton.IsEnabled = true; }
+        finally { ShareButton.IsEnabled = ResetPairingButton.IsEnabled = true; LocalBackend.IsEnabled = host is null; }
+    }
+    private async Task StopSharingAsync()
+    {
+        if (host is not null) { await host.DisposeAsync(); host = null; }
+        hostRegistry?.Dispose(); hostRegistry = null;
+        LocalCode.Text = "尚未开启共享"; CopyCodeButton.IsEnabled = false;
+        HostStatus.Text = "共享已停止"; ShareButton.Content = "开启共享";
+        await DisposeLocalAdapterAsync();
     }
     private async Task DisposeLocalAdapterAsync()
     {
@@ -256,7 +271,7 @@ public partial class MainWindow : Window
     private async Task ConnectAsync(bool fromSavedConnection = false)
     {
         if (!ConnectButton.IsEnabled || !CanSwitchDevice || exitRequested) return;
-        string server = relayAddress, code = RemoteCode.Text.Trim();
+        string server = relayAddress, code = RemoteCode.Text.Trim(), name = ConnectionName.Text.Trim();
         failedSavedConnection = null;
         using var attempt = new CancellationTokenSource();
         connectionAttempt = attempt;
@@ -268,7 +283,7 @@ public partial class MainWindow : Window
             attempt.Token.ThrowIfCancellationRequested();
             if (exitRequested) return;
             ConnectError.Text = "";
-            if (!string.IsNullOrWhiteSpace(ConnectionName.Text)) device.Name = ConnectionName.Text.Trim();
+            if (name.Length > 0) device.Name = name;
             ActivateDevice(device); UpdateDevicePicker();
             if (!fromSavedConnection)
             {
@@ -313,19 +328,6 @@ public partial class MainWindow : Window
     }
     private void CopyCode_Click(object sender, RoutedEventArgs e)
     { try { Clipboard.SetText(LocalCode.Text); StatusBar.Text = "授权码已复制。"; } catch (Exception ex) { Error(ex); } }
-    private async void ResetPairing_Click(object sender, RoutedEventArgs e)
-    {
-        try
-        {
-            string server = hostRegistry?.ServerIdentity ?? new Uri(relayAddress.TrimEnd('/') + '/').AbsoluteUri;
-            if (host is not null) { await host.DisposeAsync(); host = null; hostRegistry?.Dispose(); }
-            await DisposeLocalAdapterAsync(); LocalBackend.IsEnabled = true;
-            DeviceIdentity.Reset(DeviceIdentity.DefaultPath(server, localHostName));
-            LocalCode.Text = "身份已重置，下次开启共享后显示新码"; CopyCodeButton.IsEnabled = false;
-            ShareButton.Content = "开启共享"; HostStatus.Text = "共享已停止，旧配对码已失效。";
-        }
-        catch (Exception ex) { Error(ex); }
-    }
     private async Task DisconnectAsync()
     {
         StopChatImagePrefetch();
@@ -362,15 +364,8 @@ public partial class MainWindow : Window
                 DeviceConnectionPool<DeviceContext>.Identity(s.Server, s.Code) == DeviceConnectionPool<DeviceContext>.Identity(activeDevice.Server, activeDevice.Code));
             if (saved is not null) connectionStore.Save(saved with { AutoConnect = false });
         }
-        catch { StatusBar.Text = "无法保存自动连接设置，请使用忘记已保存连接。"; }
+        catch { StatusBar.Text = "无法保存自动连接设置，请在“管理已保存连接”中检查该设备。"; }
         await DisconnectAsync();
-    }
-    private void ForgetConnection_Click(object sender, RoutedEventArgs e)
-    {
-        failedSavedConnection = null;
-        connectionAttempt?.Cancel();
-        try { connectionStore.Forget(relayAddress); RemoteCode.Clear(); StatusBar.Text = "已忘记保存的连接；当前连接不受影响，下次启动不会自动连接。"; }
-        catch (Exception ex) { Error(ex); }
     }
     private async Task RefreshAsync()
     {
@@ -503,7 +498,8 @@ public partial class MainWindow : Window
         EmptyTitle.Text = "新会话已就绪"; EmptyDescription.Text = "在下方输入第一条消息，开始这段对话。"; EmptyConnect.Visibility = Visibility.Collapsed;
         EmptyState.Visibility = view.Messages.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         SetSessionEnabled(!actionBusy && remote?.IsConnected == true);
-        var signature = string.Join("|", view.Prompts.Select(p => p.Id + p.Kind + p.Payload?.ToJsonString()));
+        // Include revised approval text and scope, not just its request ID.
+        var signature = view.Prompts.Count == 0 ? "" : JsonSerializer.Serialize(view.Prompts, Json.Options);
         if (signature != promptSignature) { promptSignature = signature; RenderPrompts(view.Prompts); }
     }
     private readonly HashSet<string> expandedOperationGroups = [];
@@ -713,9 +709,12 @@ public partial class MainWindow : Window
         await ActionAsync(async peer =>
         {
             StatusBar.Text = "正在提交消息，等待远端确认…";
-            Task submission = agent?.CanFiles == true
-                ? new FileTransferClient(peer).SendAsync(id, text, ids, responseTimeout: TimeSpan.FromMinutes(3))
-                : peer.CallAsync("send", new { text, delivery }, responseTimeout: TimeSpan.FromMinutes(3));
+            if (ids.Length > 0 && agent?.CanFiles != true) throw new IOException("接入端暂不支持附件，消息尚未发送。");
+            if (ids.Length > 0 && delivery != "auto" && agent?.CanChooseFileDelivery != true)
+                throw new IOException("此版本接入端不支持带附件指定发送方式，请升级接入端或选择自动。");
+            Task submission = agent?.CanFiles == true && (ids.Length > 0 || delivery == "auto")
+                ? new FileTransferClient(peer).SendAsync(id, text, ids, responseTimeout: TimeSpan.FromMinutes(3), delivery: delivery)
+                : peer.CallAsync("send", new { session = id, text, delivery }, responseTimeout: TimeSpan.FromMinutes(3));
             if (await Task.WhenAny(submission, Task.Delay(TimeSpan.FromSeconds(12))) != submission)
                 StatusBar.Text = "远端确认较慢，仍在等待原请求；请勿重复发送。";
             try { await submission; }
@@ -762,9 +761,13 @@ public partial class MainWindow : Window
             }
         });
     }
-    private async void Stop_Click(object sender, RoutedEventArgs e) => await ActionAsync(async peer => { await peer.CallAsync("interrupt", null); });
+    private async void Stop_Click(object sender, RoutedEventArgs e)
+    {
+        if (current is { } target) await ActionAsync(peer => peer.CallAsync("interrupt", new { session = target.Id }));
+    }
     private void RenderPrompts(List<PendingPrompt> prompts)
     {
+        var session = current?.Id;
         PromptPanel.Children.Clear(); PromptBorder.Visibility = prompts.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
         foreach (var prompt in prompts)
         {
@@ -773,7 +776,7 @@ public partial class MainWindow : Window
             {
                 PromptPanel.Children.Add(new TextBlock { Text = prompt.Title + "\n" + prompt.Detail, TextWrapping = TextWrapping.Wrap });
                 var retry = new Button { Content = "继续任务（新一轮）" };
-                retry.Click += async (_, _) => await ActionAsync(async peer => { await peer.CallAsync("respond", new { id = prompt.Id, decision = "continue" }); });
+                retry.Click += async (_, _) => await ActionAsync(async peer => { await peer.CallAsync("respond", new { session, id = prompt.Id, decision = "continue" }); });
                 PromptPanel.Children.Add(retry);
             }
             else if (prompt.Kind is "item/tool/requestUserInput" or CodexQuestions.AsyncKind && prompt.Payload?["questions"] is JsonArray questions)
@@ -829,7 +832,7 @@ public partial class MainWindow : Window
                 {
                     var values = answers.ToDictionary(item => item.Key, item => item.Value());
                     if (values.Values.Any(value => value.Length == 0)) throw new ArgumentException("请填写每个问题的回答。");
-                    await peer.CallAsync("respond", new { id = prompt.Id, decision = "", response = new { answers = values.ToDictionary(p => p.Key, p => new { answers = p.Value }) } });
+                    await peer.CallAsync("respond", new { session, id = prompt.Id, decision = "", response = new { answers = values.ToDictionary(p => p.Key, p => new { answers = p.Value }) } });
                 });
                 PromptPanel.Children.Add(button);
             }
@@ -848,7 +851,7 @@ public partial class MainWindow : Window
                 foreach (var (label, decision) in choices)
                 {
                     var button = new Button { Content = label };
-                    button.Click += async (_, _) => await ActionAsync(async peer => { await peer.CallAsync("respond", new { id = prompt.Id, decision }); });
+                    button.Click += async (_, _) => await ActionAsync(async peer => { await peer.CallAsync("respond", new { session, id = prompt.Id, decision }); });
                     buttons.Children.Add(button);
                 }
                 PromptPanel.Children.Add(buttons);
@@ -861,7 +864,11 @@ public partial class MainWindow : Window
     private void Conversations_Click(object sender, RoutedEventArgs e) => ShowConversations();
     private void Settings_Click(object sender, RoutedEventArgs e)
     { CloseOverlays(); ConversationPage.Visibility = Visibility.Collapsed; SettingsPage.Visibility = Visibility.Visible; }
-    private void CloseOverlays() { ConnectOverlay.Visibility = NewOverlay.Visibility = ModelOverlay.Visibility = FilesOverlay.Visibility = WorkspaceOverlay.Visibility = Visibility.Collapsed; }
+    private void CloseOverlays()
+    {
+        DismissConnectionChange();
+        ConnectOverlay.Visibility = NewOverlay.Visibility = ModelOverlay.Visibility = FilesOverlay.Visibility = WorkspaceOverlay.Visibility = Visibility.Collapsed;
+    }
     private void CloseOverlay_Click(object sender, RoutedEventArgs e) { if (!actionBusy) CloseOverlays(); }
     private void OpenConnect_Click(object sender, RoutedEventArgs e)
     {
@@ -871,6 +878,7 @@ public partial class MainWindow : Window
     }
     private void SavedConnection_Changed(object sender, SelectionChangedEventArgs e)
     {
+        DeleteConnectionButton.IsEnabled = SavedConnectionsList.SelectedItem is SavedConnection;
         if (SavedConnectionsList.SelectedItem is not SavedConnection saved) return;
         RemoteCode.Text = saved.Code; ConnectionName.Text = saved.Name;
     }
@@ -885,16 +893,18 @@ public partial class MainWindow : Window
     {
         try
         {
-            if (string.IsNullOrWhiteSpace(RemoteCode.Text)) throw new ArgumentException("请输入授权码。");
-            connectionStore.Save(new(relayAddress, RemoteCode.Text.Trim(), string.IsNullOrWhiteSpace(ConnectionName.Text) ? new Uri(relayAddress).Host : ConnectionName.Text.Trim(), false));
-            SavedConnectionsList.ItemsSource = connectionStore.List(relayAddress); ConnectError.Text = "连接已保存。";
+            string code = RemoteCode.Text.Trim();
+            if (code.Length == 0) throw new ArgumentException("请输入授权码。");
+            string key = DeviceConnectionPool<DeviceContext>.Identity(relayAddress, code);
+            bool Matches(SavedConnection entry) => DeviceConnectionPool<DeviceContext>.Identity(entry.Server, entry.Code) == key;
+            var existing = connectionStore.List(relayAddress).FirstOrDefault(Matches);
+            string name = string.IsNullOrWhiteSpace(ConnectionName.Text) ? new Uri(relayAddress).Host : ConnectionName.Text.Trim();
+            connectionStore.Save(new(relayAddress, code, name, existing?.AutoConnect == true));
+            var entries = connectionStore.List(relayAddress);
+            SavedConnectionsList.ItemsSource = entries;
+            SavedConnectionsList.SelectedItem = entries.FirstOrDefault(Matches);
+            ConnectError.Text = "连接已保存。";
         }
-        catch (Exception ex) { Error(ex); }
-    }
-    private void DeleteConnection_Click(object sender, RoutedEventArgs e)
-    {
-        if (SavedConnectionsList.SelectedItem is not SavedConnection selected) return;
-        try { connectionStore.Forget(selected); SavedConnectionsList.ItemsSource = connectionStore.List(relayAddress); RemoteCode.Clear(); ConnectionName.Clear(); }
         catch (Exception ex) { Error(ex); }
     }
     private void Composer_KeyDown(object sender, KeyEventArgs e)
@@ -969,7 +979,7 @@ public partial class MainWindow : Window
         UsageText.Text = "正在读取远端套餐限额…";
         try
         {
-            var settings = Json.Read<AgentSettings>(await connection.Peer.CallAsync("settings", null, responseTimeout: TimeSpan.FromMinutes(1)));
+            var settings = Json.Read<AgentSettings>(await connection.Peer.CallAsync("settings", new { session = id }, responseTimeout: TimeSpan.FromMinutes(1)));
             if (remote != connection || selectedId != id || generation != modelSettingsGeneration) return;
             ApplyModelSettings(settings, id);
         }
@@ -1032,7 +1042,7 @@ public partial class MainWindow : Window
         {
             try
             {
-                await peer.CallAsync("configure", new { model = (ModelPicker.SelectedItem as ModelOption)?.Id ?? ModelPicker.Text.Trim(), provider = ProviderText.Text.Trim(), mode = (ModePicker.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "default", reasoningEffort = ReasoningPicker.IsEnabled ? ReasoningPicker.SelectedItem as string : null });
+                await peer.CallAsync("configure", new { session = modelSession, model = (ModelPicker.SelectedItem as ModelOption)?.Id ?? ModelPicker.Text.Trim(), provider = ProviderText.Text.Trim(), mode = (ModePicker.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "default", reasoningEffort = ReasoningPicker.IsEnabled ? ReasoningPicker.SelectedItem as string : null });
                 ModelButton.Content = (ModePicker.SelectedIndex == 1 ? "Plan" : "Build") + " · " + ModelPicker.Text.Trim();
                 CloseOverlays();
             }
@@ -1048,7 +1058,7 @@ public partial class MainWindow : Window
         ModelError.Text = "";
         await ActionAsync(async peer =>
         {
-            try { await peer.CallAsync("configure-permissions", new { permission }); CloseOverlays(); }
+            try { await peer.CallAsync("configure-permissions", new { session = modelSession, permission }); CloseOverlays(); }
             catch (Exception ex) { ModelError.Text = ex.Message; throw; }
         });
     }
@@ -1115,9 +1125,9 @@ public partial class MainWindow : Window
         }
         if (remote != connection || current?.Id != id) return;
         var dialog = new Microsoft.Win32.SaveFileDialog { FileName = file.Name, Title = "保存文件（请选择不存在的文件名）", OverwritePrompt = true };
-        if (dialog.ShowDialog(this) != true) return;
+        if (dialog.ShowDialog(this) != true || remote != connection || current?.Id != id) return;
         CloseOverlays();
-        await TransferAsync(async (client, progress, ct) => { await client.DownloadAsync(id, file.Id, dialog.FileName, progress, ct); downloadedAttachments.Remember(key, dialog.FileName); });
+        await TransferAsync(async (client, progress, ct) => { await client.DownloadAsync(id, file, dialog.FileName, progress, ct); downloadedAttachments.Remember(key, dialog.FileName); });
     }
     private void SaveSettings()
     {
@@ -1281,6 +1291,7 @@ public partial class MainWindow : Window
     {
         if (closing) return;
         e.Cancel = true;
+        DismissConnectionChange();
         if (!exitRequested) { Hide(); return; }
         if (!IsEnabled) return;
         IsEnabled = false;
