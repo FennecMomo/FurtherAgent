@@ -55,7 +55,7 @@ export HERMES_API_KEY_FILE="$HOME/.config/furtheragent/hermes-api.key"
 
 ## 前台联调
 
-接入端使用内置中继 `http://175.24.131.154:47320`，需要该入口支持 WebSocket。此包用于启动接入端。
+接入端使用内置中继 `https://furtheragent.fennecmomo.top`，需要该入口支持 WSS。此包用于启动接入端。更新时保留原设备名称和身份文件，仍可使用已有配对。
 
 ```bash
 export FURTHERAGENT_NAME=Hermes-default

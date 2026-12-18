@@ -24,6 +24,12 @@ internal static class SessionSyncChecks
         check(decoder.Apply(encoder.Encode(view)!).OutputFiles?.Single().Name=="result.png", "history replacement and output file metadata survive delta");
         view=view with { Id="two", Messages=[] };
         check(decoder.Apply(encoder.Encode(view)!).Messages.Count==0,"session switch resets incremental baseline");
+        encoder.ResetBaseline();
+        var next = encoder.Encode(view)!;
+        check(next.BaseRevision == 0 && decoder.Apply(next).Id == view.Id,
+            "reattach starts a new baseline without rewinding transport revision");
+        encoder.ResetBaseline(true);
+        check(decoder.Apply(encoder.Encode(view)!).Id == view.Id, "switching text delta mode preserves notification ordering");
         bool rejected=false;
         try { decoder.Apply(new(99,88,0,view)); } catch(IOException) { rejected=true; }
         check(rejected,"out-of-order delta fails instead of corrupting conversation");

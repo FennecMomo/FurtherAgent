@@ -15,6 +15,9 @@ public sealed class FileTransferStore : IDisposable
     internal const string OutputInstruction = "本客户端支持接收图片和文件。用户上传的图片可使用 vision_analyze 等可用图像工具查看，不要仅因 HTTP 入口而声称无法收发附件。生成的图片和文件必须实际写入下列输出目录顶层；只给出其他路径、MEDIA 标记或 Markdown 链接不会交付文件。请使用普通文件，不使用符号链接，每文件最多 100 MiB，并在回复中告知文件名。图片在回复相应位置使用 ![图片说明](attachment:文件名)，其他文件使用 [文件名](attachment:文件名)。输出目录：\n";
     public const long MaxFileBytes = 100L * 1024 * 1024;
     public const int ChunkBytes = 128 * 1024;
+    public const int MaxAttachments = 20;
+    private const int MaxWorkspaceFiles = 200;
+    private const long MaxWorkspaceBytes = 1024L * 1024 * 1024;
     private readonly string root;
     private readonly SemaphoreSlim gate = new(1);
     private readonly Dictionary<string, Upload> uploads = [];
@@ -42,13 +45,19 @@ public sealed class FileTransferStore : IDisposable
         foreach (var name in new[] { "inbox", "outbox" }) { string child = Path.Combine(dir, name); Directory.CreateDirectory(child); NoLink(child); }
         // Only our abandoned staging files; completed files are retained until the operator removes them.
         foreach (var path in Directory.EnumerateFiles(dir, "*.part").Take(100))
-            if (File.GetLastWriteTimeUtc(path) < DateTime.UtcNow.AddDays(-1) && !uploads.Values.Any(u => u.Part == path))
-            { NoLink(path); File.Delete(path); }
+            if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out _) &&
+                File.GetLastWriteTimeUtc(path) < DateTime.UtcNow.AddDays(-1) && !uploads.Values.Any(u => u.Part == path))
+            {
+                try { NoLink(path); File.Delete(path); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* Retry on a later visit. */ }
+            }
         return dir;
     }
-    private static string FileName(string name)
+    private static bool HasUploadPrefix(string name) => name.Length > 34 && name[32..34] == "__" &&
+        Guid.TryParseExact(name[..32], "N", out _);
+    private static string FileName(string name, bool uploaded = false)
     {
-        if (string.IsNullOrWhiteSpace(name) || name.Length > 180 || name is "." or ".." || name.EndsWith('.') || name.EndsWith(' ') ||
+        if (string.IsNullOrWhiteSpace(name) || name.Length > (uploaded && HasUploadPrefix(name) ? 214 : 180) || name is "." or ".." || name.EndsWith('.') || name.EndsWith(' ') ||
             name.IndexOfAny("/\\:*?\"<>|".ToCharArray()) >= 0 || name.Any(char.IsControl)) throw new ArgumentException("文件名无效。");
         return name;
     }
@@ -56,7 +65,7 @@ public sealed class FileTransferStore : IDisposable
     {
         var parts = id.Split('/');
         if (parts.Length != 2 || parts[0] is not ("inbox" or "outbox")) throw new ArgumentException("无效文件 ID。");
-        return ValidateReadableFile(Path.Combine(Workspace(session), parts[0], FileName(parts[1])));
+        return ValidateReadableFile(Path.Combine(Workspace(session), parts[0], FileName(parts[1], parts[0] == "inbox")));
     }
     private static string ValidateReadableFile(string path)
     {
@@ -73,13 +82,15 @@ public sealed class FileTransferStore : IDisposable
     {
         string dir = Workspace(session);
         var files = new List<RemoteFile>();
+        int scanned = 0;
         foreach (string area in new[] { "inbox", "outbox" })
-            foreach (var path in Directory.EnumerateFiles(Path.Combine(dir, area)).Take(201))
+            foreach (var path in Directory.EnumerateFiles(Path.Combine(dir, area)))
             {
-                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) continue;
-                var info = new FileInfo(path); if (info.Length > MaxFileBytes) continue;
-                files.Add(new(area + "/" + info.Name, area == "inbox" && info.Name.Length > 34 ? info.Name[34..] : info.Name, info.Length, Version: VersionOf(info)));
-                if (files.Count > 200) throw new IOException("会话文件过多，请在接入端清理后重试。");
+                if (++scanned > MaxWorkspaceFiles * 2) throw new IOException("会话目录条目过多，请在接入端清理后重试。");
+                var info = new FileInfo(path);
+                if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0 || info.Length > MaxFileBytes) continue;
+                files.Add(new(area + "/" + info.Name, area == "inbox" && HasUploadPrefix(info.Name) ? info.Name[34..] : info.Name, info.Length, Version: VersionOf(info)));
+                if (files.Count > MaxWorkspaceFiles) throw new IOException("会话文件过多，请在接入端清理后重试。");
             }
         return new(Path.Combine(dir, "outbox"), MaxFileBytes, ChunkBytes, files);
     }
@@ -102,7 +113,9 @@ public sealed class FileTransferStore : IDisposable
     {
         foreach (var stale in uploads.Where(p => p.Value.UpdatedAt < DateTime.UtcNow.AddHours(-1)).ToArray())
         {
-            _ = Workspace(stale.Value.Session); NoLink(stale.Value.Part); File.Delete(stale.Value.Part); uploads.Remove(stale.Key);
+            uploads.Remove(stale.Key);
+            try { _ = Workspace(stale.Value.Session); NoLink(stale.Value.Part); File.Delete(stale.Value.Part); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* Already removed or busy. */ }
         }
         string session = args["session"]?.ToString() ?? throw new ArgumentException("缺少会话。");
         if (method == "files/list") return Json.Node(ListCore(session));
@@ -110,9 +123,11 @@ public sealed class FileTransferStore : IDisposable
         {
             string name = FileName(args["name"]!.ToString()); long size = args["size"]!.GetValue<long>(); string hash = args["sha256"]!.ToString();
             if (size < 0 || size > MaxFileBytes || hash.Length != 64 || !hash.All(Uri.IsHexDigit)) throw new ArgumentException("文件大小或 SHA256 无效。");
-            if (uploads.Count >= 8) throw new IOException("待完成上传过多，请取消旧上传或重启测试接入端。");
+            if (uploads.Count >= 8) throw new IOException("同时上传的文件过多，请等待其他上传完成后再试。");
             var workspace = ListCore(session);
-            if (workspace.Files.Count >= 200 || workspace.Files.Sum(f => f.Size) + uploads.Values.Where(u => u.Session == session).Sum(u => u.Size) + size > 1024L * 1024 * 1024)
+            var reserved = uploads.Values.Where(u => u.Session == session).ToArray();
+            if (workspace.Files.Count + reserved.Length >= MaxWorkspaceFiles ||
+                workspace.Files.Sum(f => f.Size) + reserved.Sum(u => u.Size) + size > MaxWorkspaceBytes)
                 throw new IOException("会话文件额度已满（最多 200 个 / 1 GiB），请在接入端清理。");
             string id = Guid.NewGuid().ToString("N"), dir = Workspace(session), target = Path.Combine(dir, "inbox", id + "__" + name), part = Path.Combine(dir, id + ".part");
             using (new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
@@ -124,8 +139,14 @@ public sealed class FileTransferStore : IDisposable
             string id = args["id"]!.ToString();
             if (!uploads.TryGetValue(id, out var upload) || upload.Session != session) throw new IOException("上传不存在或不属于此会话。");
             upload.UpdatedAt = DateTime.UtcNow;
+            if (method == "files/abort")
+            {
+                uploads.Remove(id);
+                _ = Workspace(session);
+                if (File.Exists(upload.Part)) { NoLink(upload.Part); File.Delete(upload.Part); }
+                return Json.Node(new { ok = true });
+            }
             _ = Workspace(session); NoLink(upload.Part);
-            if (method == "files/abort") { File.Delete(upload.Part); uploads.Remove(id); return Json.Node(new { ok = true }); }
             if (method == "files/chunk")
             {
                 string encoded = args["data"]!.ToString();
@@ -137,6 +158,11 @@ public sealed class FileTransferStore : IDisposable
             }
             if (new FileInfo(upload.Part).Length != upload.Size || !string.Equals(await Hash(upload.Part, ct), upload.Hash, StringComparison.OrdinalIgnoreCase))
                 throw new IOException("文件长度或 SHA256 校验失败，未交付给 Agent。");
+            // Agent output may have grown while the upload was in flight.
+            var current = ListCore(session);
+            if (current.Files.Count >= MaxWorkspaceFiles || current.Files.Sum(f => f.Size) + upload.Size > MaxWorkspaceBytes)
+                throw new IOException("上传期间会话文件额度已满，请清理文件后重试。");
+            ct.ThrowIfCancellationRequested();
             File.Move(upload.Part, upload.Target, false); uploads.Remove(id);
             return Json.Node(new RemoteFile("inbox/" + Path.GetFileName(upload.Target), upload.Name, upload.Size, upload.Hash));
         }
@@ -186,8 +212,9 @@ public sealed class FileTransferStore : IDisposable
     }
     private string ComposeMessage(string session, string text, IEnumerable<string> ids)
     {
-        var paths = ids.Take(21).Select(id => Resolve(session, id)).ToArray();
-        if (paths.Length > 20) throw new ArgumentException("每条消息最多附加 20 个文件。");
+        var requested = ids.Take(MaxAttachments + 1).ToArray();
+        if (requested.Length > MaxAttachments) throw new ArgumentException($"每条消息最多附加 {MaxAttachments} 个文件。");
+        var paths = requested.Select(id => Resolve(session, id)).ToArray();
         return paths.Length == 0 ? text : text + ChatPresentation.UploadFooter +
             string.Join("\n", paths.Select(p => Json.Node(p).ToJsonString()));
     }
@@ -225,7 +252,11 @@ public sealed class FileTransferClient(RpcPeer peer)
                 await peer.CallAsync("files/chunk", new { session, id, offset, data = Convert.ToBase64String(buffer, 0, count) }, ct);
                 offset += count; progress?.Report(new(offset, size));
             }
-            return Json.Read<RemoteFile>(await peer.CallAsync("files/commit", new { session, id }, ct));
+            var file = Json.Read<RemoteFile>(await peer.CallAsync("files/commit", new { session, id }, ct));
+            if (file.Size != size || file.Name != Path.GetFileName(path) || file.Id != "inbox/" + id + "__" + file.Name ||
+                !string.Equals(file.Sha256, hash, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("上传回执与所选文件不一致，未加入待发送附件。");
+            return file;
         }
         catch
         {
@@ -236,9 +267,12 @@ public sealed class FileTransferClient(RpcPeer peer)
     public Task<RemoteFile> DownloadAsync(string session, string id, string destination, IProgress<FileProgress>? progress = null, CancellationToken ct = default)
         => DownloadCoreAsync(session, id, destination, progress, null, ct);
 
-    public Task<RemoteFile> DownloadPreviewAsync(string session, RemoteFile expected, string destination,
+    public Task<RemoteFile> DownloadAsync(string session, RemoteFile expected, string destination,
         IProgress<FileProgress>? progress = null, CancellationToken ct = default)
         => DownloadCoreAsync(session, expected.Id, destination, progress, expected, ct);
+    public Task<RemoteFile> DownloadPreviewAsync(string session, RemoteFile expected, string destination,
+        IProgress<FileProgress>? progress = null, CancellationToken ct = default)
+        => DownloadAsync(session, expected, destination, progress, ct);
 
     internal Task<RemoteFile> DownloadDirectImageAsync(string session, RemoteFile expected, string destination, CancellationToken ct)
         => DownloadCoreAsync(session, expected.Id, destination, null, expected, ct, directOnly: true);
@@ -251,7 +285,8 @@ public sealed class FileTransferClient(RpcPeer peer)
         string target = Path.GetFullPath(destination);
         if (File.Exists(target)) throw new IOException("目标文件已存在，请选择新名称。");
         var info = Json.Read<RemoteFile>(await CallAsync("files/stat", new { session, id }));
-        if (info.Size < 0 || info.Size > FileTransferStore.MaxFileBytes || info.Sha256.Length != 64) throw new IOException("远端文件信息无效。");
+        if (info.Id != id || info.Size < 0 || info.Size > FileTransferStore.MaxFileBytes ||
+            info.Sha256 is not { Length: 64 } || !info.Sha256.All(Uri.IsHexDigit)) throw new IOException("远端文件信息无效。");
         if (expected is not null)
         {
             string version = info.Version;
@@ -261,12 +296,14 @@ public sealed class FileTransferClient(RpcPeer peer)
                 var workspace = Json.Read<FileWorkspace>(await CallAsync("files/list", new { session }));
                 version = workspace.Files.FirstOrDefault(file => file.Id == id && file.Size == info.Size)?.Version ?? "";
             }
-            if (info.Id != id || info.Size != expected.Size ||
+            if (info.Size != expected.Size ||
                 expected.Version.Length > 0 && version != expected.Version ||
                 expected.Sha256.Length > 0 && !string.Equals(info.Sha256, expected.Sha256, StringComparison.OrdinalIgnoreCase))
-                throw new IOException("聊天文件已变化，请等待更新后的会话记录。");
+                throw new IOException("文件已变化，请刷新文件列表后重新选择。");
         }
-        string part = target + "." + Guid.NewGuid().ToString("N") + ".part";
+        // Keep the staging name short even if the selected filename is near
+        // the filesystem component limit (including UTF-8 names on Android).
+        string part = Path.Combine(Path.GetDirectoryName(target)!, ".fa-" + Guid.NewGuid().ToString("N") + ".part");
         try
         {
             await using (var stream = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None, FileTransferStore.ChunkBytes, true))
@@ -283,10 +320,12 @@ public sealed class FileTransferClient(RpcPeer peer)
                 }
                 if (!string.Equals(Convert.ToHexString(hash.GetHashAndReset()), info.Sha256, StringComparison.OrdinalIgnoreCase)) throw new IOException("下载 SHA256 校验失败，文件未交付。");
             }
+            ct.ThrowIfCancellationRequested();
             File.Move(part, target, false); return info;
         }
         finally { if (File.Exists(part)) File.Delete(part); }
     }
-    public async Task SendAsync(string session, string text, IEnumerable<string> fileIds, CancellationToken ct = default, TimeSpan? responseTimeout = null) =>
-        await peer.CallAsync("send-files", new { session, text, files = fileIds.ToArray() }, ct, responseTimeout);
+    public async Task SendAsync(string session, string text, IEnumerable<string> fileIds, CancellationToken ct = default,
+        TimeSpan? responseTimeout = null, string delivery = "auto") =>
+        await peer.CallAsync("send-files", new { session, text, files = fileIds.ToArray(), delivery }, ct, responseTimeout);
 }

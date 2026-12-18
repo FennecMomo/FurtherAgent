@@ -86,8 +86,8 @@ This CLI does not read or modify WPF settings and never opens a desktop window.
                 _ = Required("model");
                 if (options.GetValueOrDefault("mode", "default") is not ("default" or "plan")) throw new ArgumentException("Mode must be default or plan.");
             }
-            if (options.TryGetValue("delivery", out var delivery) && delivery is not ("auto" or "queue" or "steer")) throw new ArgumentException("Delivery must be auto, queue or steer.");
-            if (options.GetValueOrDefault("delivery", "auto") != "auto" && (options.ContainsKey("file") || options.ContainsKey("file-id"))) throw new ArgumentException("Explicit delivery mode currently supports text only.");
+            string delivery = options.GetValueOrDefault("delivery", "auto");
+            if (delivery is not ("auto" or "queue" or "steer")) throw new ArgumentException("Delivery must be auto, queue or steer.");
             if (command == "respond")
             {
                 requestId = Required("request-id");
@@ -136,8 +136,9 @@ This CLI does not read or modify WPF settings and never opens a desktop window.
                 try { await OperationGroups.NegotiateAsync(peer); }
                 catch (IOException) when (peer.Completion?.IsCompleted == false) { /* Legacy hosts keep their existing snapshot protocol. */ }
                 var view = await Call("attach", new { id = session });
+                if (view?["id"]?.ToString() != session) throw new IOException("The host returned a different session. No action was submitted.");
                 if (command is "read" or "watch") Emit("session", view);
-                if (command == "settings") Emit("settings", await Call("settings", null));
+                if (command == "settings") Emit("settings", await Call("settings", new { session }));
                 if (command is "archive" or "unarchive")
                 {
                     var agents = Json.Read<AgentInfo[]>(await Call("agents", null));
@@ -148,8 +149,11 @@ This CLI does not read or modify WPF settings and never opens a desktop window.
                 {
                     var agents = Json.Read<AgentInfo[]>(await Call("agents", null));
                     bool supported = agents.Any(a => a.Available && a.CanFiles);
-                    if (options.GetValueOrDefault("delivery", "auto") != "auto" && !agents.Any(a => a.Available && a.CanChooseDelivery))
+                    if (delivery != "auto" && !agents.Any(a => a.Available && a.CanChooseDelivery))
                         throw new NotSupportedException("Remote adapter does not support explicit delivery modes.");
+                    if (delivery != "auto" && (options.ContainsKey("file") || options.ContainsKey("file-id")) &&
+                        !agents.Any(a => a.Available && a.CanChooseFileDelivery))
+                        throw new NotSupportedException("Upgrade the host before selecting a delivery mode for attachments, or use --delivery auto.");
                     var transfer = new FileTransferClient(peer);
                     if (!supported && (command is not ("send" or "interrupt-send") || options.ContainsKey("file") || options.ContainsKey("file-id")))
                         throw new NotSupportedException("Remote host needs file transfer support (0.4.0+).");
@@ -177,13 +181,17 @@ This CLI does not read or modify WPF settings and never opens a desktop window.
                                 phase => Emit("phase", new { message = phase }), ct);
                             Emit("accepted", new { ok = true });
                         }
-                        else if (supported) { await transfer.SendAsync(session!, text!, ids, ct); Emit("accepted", new { ok = true }); }
-                        else Emit("accepted", await Call("send", new { text, delivery = options.GetValueOrDefault("delivery", "auto") }));
+                        else if (supported && (ids.Count > 0 || delivery == "auto"))
+                        {
+                            await transfer.SendAsync(session!, text!, ids, ct, delivery: delivery);
+                            Emit("accepted", new { ok = true });
+                        }
+                        else Emit("accepted", await Call("send", new { session, text, delivery }));
                     }
                 }
-                if (command == "stop") Emit("accepted", await Call("interrupt", null));
-                if (command == "respond") Emit("accepted", await Call("respond", new { id = requestId, decision = options.GetValueOrDefault("decision", ""), response }));
-                if (command == "configure") Emit("accepted", await Call("configure", new { model = Required("model"), provider = options.GetValueOrDefault("provider", ""), mode = options.GetValueOrDefault("mode", "default"), reasoningEffort = options.GetValueOrDefault("reasoning-effort") }));
+                if (command == "stop") Emit("accepted", await Call("interrupt", new { session }));
+                if (command == "respond") Emit("accepted", await Call("respond", new { session, id = requestId, decision = options.GetValueOrDefault("decision", ""), response }));
+                if (command == "configure") Emit("accepted", await Call("configure", new { session, model = Required("model"), provider = options.GetValueOrDefault("provider", ""), mode = options.GetValueOrDefault("mode", "default"), reasoningEffort = options.GetValueOrDefault("reasoning-effort") }));
             }
             if (seconds > 0)
             {

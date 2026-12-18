@@ -10,7 +10,7 @@ public static class DirectNetwork
         AllowAutoRedirect = allowAutoRedirect
     };
 
-    public static HttpClient CreateHttpClient(TimeSpan? timeout = null) => new(CreateHandler())
+    public static HttpClient CreateHttpClient(TimeSpan? timeout = null, bool allowAutoRedirect = true) => new(CreateHandler(allowAutoRedirect))
     {
         Timeout = timeout ?? TimeSpan.FromSeconds(100)
     };

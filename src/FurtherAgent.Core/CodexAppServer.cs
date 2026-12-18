@@ -18,6 +18,11 @@ internal sealed class CodexAppServerRequestException(string method, string detai
 
 internal sealed class CodexAppServer : ICodexMetadata
 {
+    internal static readonly object ClientInfo = new
+    {
+        name = "furtheragent", title = "FurtherAgent",
+        version = typeof(CodexAppServer).Assembly.GetName().Version!.ToString(3)
+    };
     private readonly Process process;
     private readonly Task stderr;
     private int sequence;
@@ -83,7 +88,7 @@ internal sealed class CodexAppServer : ICodexMetadata
     {
         try
         {
-            await client.CallAsync("initialize", new { clientInfo = new { name = "furtheragent", title = "FurtherAgent", version = "0.11.0" }, capabilities = new { experimentalApi = true } }, ct);
+            await client.CallAsync("initialize", new { clientInfo = ClientInfo, capabilities = new { experimentalApi = true } }, ct);
             await client.process.StandardInput.WriteLineAsync("{\"method\":\"initialized\"}");
             await client.process.StandardInput.FlushAsync(ct);
             return client;

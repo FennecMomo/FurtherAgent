@@ -14,20 +14,20 @@ public sealed class MailboxClient : IDisposable
     private static Uri Address(string server)
     {
         var uri = new Uri(server.TrimEnd('/') + '/');
-        if (!RegistryClient.IsSupportedAddress(uri) || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0)
+        if (!RegistryClient.IsSupportedAddress(uri))
             throw new ArgumentException("请填写不含凭据、查询或片段的 HTTPS 中继地址，或使用 http://IP:端口 直连中继。");
-        return uri;
+        return RelayEndpoint.Transport(uri);
     }
     public MailboxClient(string server, MailboxBinding binding)
     {
         Server = Address(server).AbsoluteUri; Binding = binding;
         if (string.IsNullOrWhiteSpace(binding.Code) || string.IsNullOrWhiteSpace(binding.Token)) throw new ArgumentException("留言箱尚未绑定。");
-        http = DirectNetwork.CreateHttpClient(TimeSpan.FromSeconds(60)); http.BaseAddress = new Uri(Server);
+        http = DirectNetwork.CreateHttpClient(TimeSpan.FromSeconds(60), allowAutoRedirect: false); http.BaseAddress = new Uri(Server);
         http.DefaultRequestHeaders.Authorization = new("Bearer", binding.Token);
     }
     public static async Task<MailboxBinding> PairAsync(string server, string code, CancellationToken ct = default)
     {
-        using var http = DirectNetwork.CreateHttpClient(TimeSpan.FromSeconds(30)); http.BaseAddress = Address(server);
+        using var http = DirectNetwork.CreateHttpClient(TimeSpan.FromSeconds(30), allowAutoRedirect: false); http.BaseAddress = Address(server);
         using var response = await http.PostAsJsonAsync("mailboxes/pair", new MailboxPair(code), Json.Options, ct);
         await CheckAsync(response, ct);
         return await response.Content.ReadFromJsonAsync<MailboxBinding>(Json.Options, ct) ?? throw new IOException("留言箱绑定返回为空。");

@@ -24,13 +24,13 @@ public static class DeviceIdentity
             return Path.Combine(root, scope + ".identity");
         }
 
-        if (!string.Equals(server.TrimEnd('/'), RelayEndpoint.Address, StringComparison.OrdinalIgnoreCase)) return PathFor(server);
+        if (!string.Equals(server.TrimEnd('/'), RelayEndpoint.LegacyAddress, StringComparison.OrdinalIgnoreCase)) return PathFor(server);
 
-        string direct = PathFor(new Uri(RelayEndpoint.Address).AbsoluteUri);
+        string direct = PathFor(new Uri(RelayEndpoint.LegacyAddress).AbsoluteUri);
         if (File.Exists(direct)) return direct;
 
-        // Reuse the original file and lock so upgrading from HTTPS keeps the same pairing code.
-        string legacy = PathFor(new Uri(RelayEndpoint.LegacyAddress).AbsoluteUri);
+        // Some installations predate the fixed-IP identity. Reuse their original lock and key.
+        string legacy = PathFor(new Uri(RelayEndpoint.Address).AbsoluteUri);
         return File.Exists(legacy) ? legacy : direct;
     }
     public static FileStream Lock(string path) => new(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);

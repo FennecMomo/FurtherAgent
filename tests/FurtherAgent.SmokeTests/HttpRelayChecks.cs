@@ -20,6 +20,8 @@ internal static class HttpRelayChecks
 
         check(IsRejected("http://relay.example:47320"), "HTTP addresses using a non-loopback hostname are rejected");
         check(IsRejected("ftp://192.0.2.15:47320"), "non-HTTP relay schemes are rejected");
+        check(IsRejected("https://test@example.org") && IsRejected("https://example.org/?setting=1") &&
+            IsRejected("https://example.org/#fragment"), "relay addresses cannot contain credentials, queries or fragments");
         check(IsRejected("http://[2001:db8::15:47320"), "malformed numeric relay addresses are rejected");
     }
 

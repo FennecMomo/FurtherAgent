@@ -101,6 +101,12 @@ internal static class MailboxChecks
             var setupOutput = await Cli("setup", "--server", url, "--name", "Mailbox smoke home", "--identity-file", identity);
             check(File.Exists(Event(setupOutput, "mailbox-account")["accountFile"]!.ToString()),
                 "Agent tool setup reuses the existing identity without requiring a running DSH session");
+            string existing = MailboxAgentAccount.Register("Offline alias test", new Uri(RelayEndpoint.LegacyAddress).AbsoluteUri, identity);
+            var alias = await Cli("setup", "--server", RelayEndpoint.Address, "--name", "Offline alias test", "--identity-file", identity);
+            check(Event(alias, "mailbox-account")["accountFile"]!.ToString() == existing &&
+                Event(await Cli("accounts"), "mailbox-accounts").AsArray().Any(item => item?["accountFile"]?.ToString() == existing &&
+                    item["server"]?.ToString() == RelayEndpoint.Address + "/"),
+                "CLI shares the host's device account path across built-in aliases and reports its actual HTTPS endpoint");
             string replyId = Guid.NewGuid().ToString("N");
             var replyOutput = await Cli("reply", "--account-file", accountPath, "--id", replyId, "--text", "小夜的延迟回信。");
             check(Event(replyOutput, "mailbox-saved")["sender"]?.ToString() == "agent" &&

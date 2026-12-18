@@ -12,6 +12,13 @@ public sealed class SessionSyncEncoder(bool textDeltas = false)
     private SessionView? previous;
     private string? fingerprint;
     private long revision;
+    // An attach response is outside the notification stream. The decoder still
+    // remembers its last revision, but the next push must be a fresh baseline.
+    internal void ResetBaseline(bool? useTextDeltas = null)
+    {
+        previous = null; fingerprint = null;
+        if (useTextDeltas.HasValue) textDeltas = useTextDeltas.Value;
+    }
     public SessionUpdate? Encode(SessionView view)
     {
         string next = Json.Node(view).ToJsonString();

@@ -1,4 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup><Compile Include="../TestProfile.cs" /></ItemGroup>
   <ItemGroup><ProjectReference Include="../../src/FurtherAgent.Core/FurtherAgent.Core.csproj" /><ProjectReference Include="../../src/FurtherAgent.Cli/FurtherAgent.Cli.csproj" /><ProjectReference Include="../../src/FurtherAgent.Mobile/FurtherAgent.Mobile.csproj" /></ItemGroup>
 </Project>

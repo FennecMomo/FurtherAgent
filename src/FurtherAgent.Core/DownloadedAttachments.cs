@@ -20,7 +20,10 @@ public sealed class DownloadedAttachments(string root)
         try
         {
             var record = JsonSerializer.Deserialize<Entry>(File.ReadAllText(Path.Combine(root, key + ".json")));
-            return record is not null && File.Exists(record.Path) && new FileInfo(record.Path).Length == record.Size ? record.Path : null;
+            if (record is null || !File.Exists(record.Path)) return null;
+            var file = new FileInfo(record.Path);
+            return file.Length == record.Size && (record.ModifiedUtcTicks is null || file.LastWriteTimeUtc.Ticks == record.ModifiedUtcTicks)
+                ? file.FullName : null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }
@@ -101,7 +104,7 @@ public sealed class DownloadedAttachments(string root)
         string target = Path.Combine(root, key + ".json"), temporary = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            File.WriteAllText(temporary, JsonSerializer.Serialize(new Entry(info.FullName, info.Length)));
+            File.WriteAllText(temporary, JsonSerializer.Serialize(new Entry(info.FullName, info.Length, info.LastWriteTimeUtc.Ticks)));
             File.Move(temporary, target, true);
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
@@ -115,7 +118,7 @@ public sealed class DownloadedAttachments(string root)
         return Path.Combine(directory, string.IsNullOrWhiteSpace(safeName) || safeName is "." or ".." ? "attachment" : safeName);
     }
 
-    private sealed record Entry(string Path, long Size);
+    private sealed record Entry(string Path, long Size, long? ModifiedUtcTicks = null);
 
     private sealed record Prefetch(RpcPeer Peer, CancellationToken Cancellation)
     {

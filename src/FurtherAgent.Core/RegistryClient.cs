@@ -7,7 +7,8 @@ namespace FurtherAgent.Core;
 public sealed class RegistryClient : IDisposable
 {
     private readonly HttpClient http;
-    public string ServerIdentity => http.BaseAddress!.AbsoluteUri;
+    public string ServerIdentity { get; }
+    internal Uri TransportAddress => http.BaseAddress!;
     public event Action<string, int, Exception>? ConnectionRetry;
     public async Task CheckHealthAsync(CancellationToken ct)
     {
@@ -22,10 +23,12 @@ public sealed class RegistryClient : IDisposable
         var uri = new Uri(url.TrimEnd('/') + '/');
         if (!IsSupportedAddress(uri))
             throw new ArgumentException("请使用 HTTPS 中继地址，或填写 http://IP:端口 直连中继。");
-        http = DirectNetwork.CreateHttpClient(TimeSpan.FromSeconds(10));
-        http.BaseAddress = uri;
+        ServerIdentity = RelayEndpoint.Identity(uri);
+        http = DirectNetwork.CreateHttpClient(TimeSpan.FromSeconds(10), allowAutoRedirect: false);
+        http.BaseAddress = RelayEndpoint.Transport(uri);
     }
     public static bool IsSupportedAddress(Uri uri) => uri.IsAbsoluteUri &&
+        uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0 &&
         (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp &&
             (uri.IsLoopback || uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6));
 

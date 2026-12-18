@@ -38,6 +38,35 @@ internal static class CodexLiteChecks
             bool rejected = false;
             try { await restarted.AttachAsync(one.Id, ct); } catch (IOException) { rejected = true; }
             check(rejected && (await restarted.CreateAsync(Request(), "lite:open", second, ct)).Id == two.Id, "old thread hidden; second unchanged");
+            await using var hub = new SharedAgentHub(() => CodexDesktopAdapter.Lite(home));
+            await using var a = await hub.ConnectAsync(ct);
+            await using var b = await hub.ConnectAsync(ct);
+            await a.AttachAsync(replacement.Id, ct);
+            await b.AttachAsync(replacement.Id, ct);
+            SessionView? retired = null;
+            b.Changed += v => retired = v;
+            var nextRequest = Request();
+            var next = await a.CreateAsync(nextRequest, "lite:reset", first, ct);
+            check(next.Id != replacement.Id && retired is { Status: "readOnly", CanSend: false, CanConfigure: false },
+                "reset retires a second controller's old Lite view");
+            check((await a.CreateAsync(nextRequest, "lite:reset", first, ct)).Id == next.Id,
+                "retry after the reset response was lost returns the same replacement");
+            static async Task<bool> Rejected(Task action)
+            {
+                try { await action; return false; }
+                catch (IOException) { return true; }
+            }
+            check(await Rejected(b.SettingsAsync(ct)) && await Rejected(b.CreateAsync(Request(), "lite:reset", first, ct)),
+                "retired controller cannot operate or overwrite the newer conversation");
+            check(await Rejected(a.AttachAsync(replacement.Id, ct)) && (await a.AttachAsync(next.Id, ct)).Id == next.Id,
+                "invalidated links stay closed and the new Lite session attaches");
+            check(await Rejected(a.CreateAsync(reset, "lite:reset", first, ct)) &&
+                (await b.CreateAsync(Request(), "lite:open", first, ct)).Id == next.Id,
+                "late replay of an older reset cannot undo the latest one");
+            File.Delete(Path.Combine(home, "furtheragent", "create-requests", reset + ".previous"));
+            check(await Rejected(a.CreateAsync(reset, "lite:reset", first, ct)) &&
+                (await restarted.ListAsync(ct)).Any(s => s.Id == next.Id),
+                "older unmarked creation requests cannot revive retired Lite threads");
         }
         finally { Directory.Delete(root, true); }
     }

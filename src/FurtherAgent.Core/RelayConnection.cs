@@ -34,7 +34,7 @@ public sealed class DeviceHost : IAsyncDisposable
     {
         this.registry = registry; this.factory = factory ?? (() => new CodexDesktopAdapter()); agents = new(this.factory); files = new(() => new FileTransferStore(filesRoot)); this.persistentIdentity = persistentIdentity; this.enableLan = enableLan;
         // Isolated HTTP relays require explicit opt-in, so local fixtures do not query public STUN.
-        var relay = new Uri(registry.ServerIdentity);
+        var relay = registry.TransportAddress;
         this.enableP2p = enableP2p ?? (relay.Scheme == Uri.UriSchemeHttps || !relay.IsLoopback);
     }
 
@@ -241,16 +241,30 @@ public sealed class DeviceHost : IAsyncDisposable
             // The root stream carries global completion notices once. Mini peers
             // only consume their selected session updates.
             if (physical) adapter.Completed += completion => { if (!completions.Writer.TryWrite(completion)) socket.Abort(); };
-            adapter.Changed += view => updates.Writer.TryWrite(view);
+            SessionView? newest = null, attachedSnapshot = null;
+            adapter.Changed += view =>
+            {
+                Volatile.Write(ref newest, view);
+                updates.Writer.TryWrite(view);
+            };
             adapter.Faulted += message => { Status?.Invoke(message); socket.Abort(); };
             string? attachedSession = null;
             var chatImages = new ChatImageFiles(agents.CodexGeneratedImagesRoot);
-            TaskCompletionSource? attaching = null;
+            // The response and the push stream must agree on the selected session.
+            // Hold through the actual response write, including rejected attaches.
+            var publication = new SemaphoreSlim(1, 1);
+            bool attaching = false;
             peer.ResponseSent += method =>
             {
-                if (method == "attach") Interlocked.Exchange(ref attaching, null)?.TrySetResult();
+                if (method == "attach" && attaching) { attaching = false; publication.Release(); }
             };
             bool SupportsFiles(AgentInfo info) => info.Id is not ("dsh" or "antigravity") || info.CanFiles;
+            AgentInfo Advertise(AgentInfo info) => info with
+            {
+                CanFiles = SupportsFiles(info),
+                CanChooseFileDelivery = SupportsFiles(info) && info.CanChooseDelivery,
+                CanThumbnails = info.Id is "hermes" or "codex" || info.CanThumbnails
+            };
             void RequireFileTransfers()
             {
                 var info = adapter.Info;
@@ -268,12 +282,26 @@ public sealed class DeviceHost : IAsyncDisposable
             }
             async Task<JsonNode> Attach(string id, CancellationToken token)
             {
-                Volatile.Write(ref attaching, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
-                var view = WithFiles(await adapter.AttachAsync(id, token));
-                if (adapter.Info.Id == "hermes" || adapter.Info.Id == "dsh" && adapter.Info.CanFiles)
-                    await adapter.SetFileWorkspaceAsync(files.Value.List(id).Outbox, token);
-                historySource = view; attachedSession = view.Id;
-                return Json.Node(UseHistoryPaging() ? HistoryPaging.Latest(view, Volatile.Read(ref paged) >= 2, Volatile.Read(ref paged) >= 3) : view);
+                await publication.WaitAsync(token);
+                attaching = true;
+                var snapshot = await adapter.AttachAsync(id, token);
+                try
+                {
+                    if (snapshot.Id != id) throw new IOException("接入端返回了不同的会话，请重新选择。");
+                    var view = WithFiles(snapshot);
+                    if (adapter.Info.Id == "hermes" || adapter.Info.Id == "dsh" && adapter.Info.CanFiles)
+                        await adapter.SetFileWorkspaceAsync(files.Value.List(id).Outbox, token);
+                    historySource = view; attachedSession = view.Id;
+                    attachedSnapshot = snapshot;
+                    sync.ResetBaseline();
+                    return Json.Node(UseHistoryPaging() ? HistoryPaging.Latest(view, Volatile.Read(ref paged) >= 2, Volatile.Read(ref paged) >= 3) : view);
+                }
+                catch
+                {
+                    // The adapter has already switched. The old selection is no longer safe.
+                    socket.Abort();
+                    throw;
+                }
             }
             string FileSession(JsonNode? args)
             {
@@ -291,12 +319,22 @@ public sealed class DeviceHost : IAsyncDisposable
                 RequireFileTransfers();
                 string id = FileSession(args), text = args!["text"]?.ToString() ?? "";
                 if (text.Length > 100000) throw new ArgumentException("消息过长。");
-                var ids = args["files"]?.AsArray().Select(x => x!.ToString()).ToArray() ?? [];
+                string delivery = args["delivery"]?.ToString() ?? "auto";
+                if (delivery != "auto" && (!adapter.Info.CanChooseDelivery || delivery is not ("queue" or "steer")))
+                    throw new IOException("当前接入端不支持所选的附件发送方式。");
+                var ids = args["files"]?.AsArray().Take(FileTransferStore.MaxAttachments + 1).Select(x => x!.ToString()).ToArray() ?? [];
                 if (string.IsNullOrWhiteSpace(text) && ids.Length == 0) throw new ArgumentException("消息不能为空。");
                 string composed = await files.Value.ComposeMessageAsync(id, text, ids, token);
-                await adapter.SendAsync(composed, token); return Json.Node(new { ok = true });
+                await adapter.SendAsync(composed, delivery, token); return Json.Node(new { ok = true });
             }
-            peer.Handler = async (method, args, token) => method switch
+            peer.Handler = async (method, args, token) =>
+            {
+                if (method is "send" or "interrupt" or "interrupt-send" or "respond" or "settings" or "configure" or "configure-permissions"
+                    && args?["session"] is { } expected && expected.ToString() != attachedSession)
+                    throw new IOException("当前会话已切换，请重新打开目标会话再操作。");
+                return await HandleAsync(method, args, token);
+            };
+            async Task<JsonNode?> HandleAsync(string method, JsonNode? args, CancellationToken token) => method switch
             {
                 "history-mode" => Json.Node(new { enabled = Interlocked.Exchange(ref paged, args?["version"]?.GetValue<int>() is 3 ? 3 : args?["version"]?.GetValue<int>() is 2 ? 2 : 1) >= 0, version = Volatile.Read(ref paged) }),
                 "history" => Json.Node(HistoryPaging.Page(historySource is { } history && history.Id == FileSession(args) ? history : throw new IOException("请先打开会话。"),
@@ -305,7 +343,7 @@ public sealed class DeviceHost : IAsyncDisposable
                 "session-channel/open" when channels is not null => await channels.AcceptAsync(args, token),
                 "p2p/offer" when publicPeerAvailable => await AcceptPublicOffer(args, token),
                 "lan-info" => lan is null ? null : Json.Node(lan.Pairing),
-                "agents" => Json.Node(new[] { adapter.Info with { CanFiles = SupportsFiles(adapter.Info), CanThumbnails = adapter.Info.Id is "hermes" or "codex" || adapter.Info.CanThumbnails } }),
+                "agents" => Json.Node(new[] { Advertise(adapter.Info) }),
                 "sessions" => Json.Node(await adapter.ListAsync(token)),
                 "attach" => await Attach(args!["id"]!.GetValue<string>(), token),
                 "send-files" => await SendFiles(args, token),
@@ -346,17 +384,24 @@ public sealed class DeviceHost : IAsyncDisposable
                 {
                     await foreach (var view in updates.Reader.ReadAllAsync(pumping.Token))
                     {
-                        while (Volatile.Read(ref attaching) is { } pendingAttach)
-                            await pendingAttach.Task.WaitAsync(pumping.Token);
-                        if (view.Id != attachedSession) continue;
-                        int mode = Volatile.Read(ref incremental);
-                        if (mode != lastIncremental) { sync = new SessionSyncEncoder(textDeltas: mode >= 2); lastIncremental = mode; }
-                        var enriched = WithFiles(view);
-                        historySource = enriched;
-                        if (UseHistoryPaging()) enriched = HistoryPaging.Latest(enriched, Volatile.Read(ref paged) >= 2, Volatile.Read(ref paged) >= 3);
-                        var update = sync.Encode(enriched);
-                        if (update is not null)
+                        await publication.WaitAsync(pumping.Token);
+                        try
+                        {
+                            // SharedAgentHub publishes the same instance that attach returns.
+                            // Skip its echo and snapshots superseded while waiting for the reply.
+                            if (view.Id != attachedSession || ReferenceEquals(view, attachedSnapshot) ||
+                                !ReferenceEquals(view, Volatile.Read(ref newest))) continue;
+                            attachedSnapshot = null;
+                            int mode = Volatile.Read(ref incremental);
+                            if (mode != lastIncremental) { sync.ResetBaseline(mode >= 2); lastIncremental = mode; }
+                            var enriched = WithFiles(view);
+                            historySource = enriched;
+                            if (UseHistoryPaging()) enriched = HistoryPaging.Latest(enriched, Volatile.Read(ref paged) >= 2, Volatile.Read(ref paged) >= 3);
+                            var update = sync.Encode(enriched);
+                            if (update is null) continue;
                             await peer.NotifyAsync(mode > 0 ? "session-update" : "session", mode > 0 ? (object)update : enriched);
+                        }
+                        finally { publication.Release(); }
                         await Task.Delay(500, pumping.Token);
                     }
                 }

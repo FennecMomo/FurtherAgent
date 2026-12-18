@@ -37,6 +37,42 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
             sessions.Add(id, entry); return entry;
         }
     }
+    private Task<Entry> GetForAttachAsync(string id, CancellationToken ct)
+    {
+        if (!catalog.Value.Info.DedicatedChat) return Task.FromResult(Get(id));
+        // Serialize membership with reset. An outdated link must not allocate
+        // a new adapter or consume one of the limited session slots.
+        return Catalog(async a =>
+        {
+            if (!(await a.ListAsync(ct)).Any(s => s.Id == id))
+                throw new IOException("此对话已重置，请重新选择工作区。");
+            return Get(id);
+        }, ct);
+    }
+
+    private async Task<SessionInfo> ResetLiteAsync(CodexDesktopAdapter adapter, CodexLiteCatalog lite,
+        Entry? selected, string request, string cwd, CancellationToken ct)
+    {
+        cwd = CodexWorkspaces.DirectoryPath(cwd);
+        if (lite.FindRequest(request, cwd) is { } replay) return replay;
+        var current = lite.Sessions().FirstOrDefault(s => CodexWorkspaces.SamePath(s.Cwd, cwd));
+        if (current is null || selected is null || selected.View?.Id != current.Id)
+            throw new IOException("工作区已切换，请重新打开当前对话后再新建。");
+        await selected.Operations.WaitAsync(ct);
+        try
+        {
+            if (selected.Retired || selected.Adapter is not CodexDesktopAdapter { ReadyForLiteReset: true })
+                throw new IOException("请等待当前任务结束，并处理待确认操作后再新建对话。");
+            var next = await adapter.CreateAsync(request, "lite:reset", cwd, ct);
+            if (current.Id != next.Id)
+            {
+                lock (gate) sessions.Remove(current.Id);
+                await selected.RetireAsync();
+            }
+            return next;
+        }
+        finally { selected.Operations.Release(); }
+    }
     private async Task<T> Catalog<T>(Func<IAgentAdapter, Task<T>> action, CancellationToken ct)
     {
         await catalogGate.WaitAsync(ct);
@@ -55,6 +91,7 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
         public SemaphoreSlim Operations { get; } = new(1, 1);
         public SessionView? View { get; private set; }
         public bool Initialized;
+        public bool Retired { get; private set; }
         public event Action<SessionView>? Changed;
         public event Action<string>? Faulted;
         public event Action<SessionCompletion>? Completed;
@@ -69,7 +106,25 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
         private int observers;
         public void Observe(bool add)
         {
-            lock (stateGate) { observers += add ? 1 : -1; Adapter.SetObserved(observers > 0); }
+            lock (stateGate) { observers += add ? 1 : -1; if (!Retired) Adapter.SetObserved(observers > 0); }
+        }
+        public void CheckCurrent()
+        {
+            if (Retired) throw new IOException("此对话已被替换，请重新选择工作区。");
+        }
+        public async Task RetireAsync()
+        {
+            lock (stateGate)
+            {
+                Retired = true;
+                if (View is { } old)
+                {
+                    View = old with { Status = "readOnly", StatusDetail = "此对话已被替换，请重新选择工作区。",
+                        CanSend = false, CanConfigure = false, CanStop = false, Prompts = [] };
+                    Changed?.Invoke(View);
+                }
+            }
+            await Adapter.DisposeAsync();
         }
         public Entry(Func<IAgentAdapter> factory, string id)
         {
@@ -98,6 +153,7 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
         {
             lock (stateGate)
             {
+                if (Retired) return View!;
                 if (expectedRevision is long expected && viewRevision != expected && View is { } latest) return latest;
                 View = view with { Prompts = view.Prompts.Where(p => !answered.Contains(p.Id)).ToList() };
                 Interlocked.Increment(ref viewRevision);
@@ -130,16 +186,19 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
         private void OnFaulted(string reason) => Faulted?.Invoke(reason);
         public Task<IReadOnlyList<SessionInfo>> ListAsync(CancellationToken ct) => hub.Catalog(a => a.ListAsync(ct), ct);
         public Task<SessionInfo> CreateAsync(string id, string title, CancellationToken ct) => hub.Catalog(a => a.CreateAsync(id, title, ct), ct);
-        public Task<SessionInfo> CreateAsync(string id, string title, string cwd, CancellationToken ct) => hub.Catalog(a => a.CreateAsync(id, title, cwd, ct), ct);
+        public Task<SessionInfo> CreateAsync(string id, string title, string cwd, CancellationToken ct) =>
+            hub.Catalog(a => title == "lite:reset" && a is CodexDesktopAdapter { LiteCatalog: { } lite } codex
+                ? hub.ResetLiteAsync(codex, lite, selected, id, cwd, ct) : a.CreateAsync(id, title, cwd, ct), ct);
         public Task<IReadOnlyList<WorkspaceInfo>> WorkspacesAsync(CancellationToken ct) => hub.Catalog(a => a.WorkspacesAsync(ct), ct);
         public Task<WorkspaceDirectories> BrowseDirectoriesAsync(string path, CancellationToken ct) => hub.Catalog(a => a.BrowseDirectoriesAsync(path, ct), ct);
         public Task<WorkspaceInfo> AddWorkspaceAsync(string id, string path, string folder, CancellationToken ct) => hub.Catalog(a => a.AddWorkspaceAsync(id, path, folder, ct), ct);
         public async Task<SessionView> AttachAsync(string id, CancellationToken ct)
         {
-            var next = hub.Get(id);
+            var next = await hub.GetForAttachAsync(id, ct);
             await next.Operations.WaitAsync(ct);
             try
             {
+                next.CheckCurrent();
                 await next.RecoverAsync();
                 if (!next.Initialized) { await Probe(next.Adapter, ct); next.Initialized = true; }
                 long revision = next.ViewRevision;
@@ -158,7 +217,7 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
         {
             var entry = selected ?? throw new IOException("请先选择会话。");
             await entry.Operations.WaitAsync(ct);
-            try { return await action(entry); } finally { entry.Operations.Release(); }
+            try { entry.CheckCurrent(); return await action(entry); } finally { entry.Operations.Release(); }
         }
         private Task Run(Func<Entry, Task> action, CancellationToken ct) => Run(async e => { await action(e); return true; }, ct);
         public Task<AgentSettings> SettingsAsync(CancellationToken ct) => Run(e => e.Adapter.SettingsAsync(ct), ct);

@@ -2,7 +2,9 @@
 
 这个包是中继服务 `FurtherAgent.Server`，不是 Hermes 接入端 `FurtherAgent.Host`。
 Linux x64 自包含发布，包含 .NET / ASP.NET Core 运行时；不要求服务器安装 .NET 10。
-在目标服务器上验证进程启动、网络入口和实际配对。Windows 桌面端和接入端 0.16.4、Android 0.14.3 内置公网中继 `http://175.24.131.154:47320`。
+从 Windows 和接入端 0.18.9、Android 0.14.11、Lite 0.1.2 起，内置中继使用 `https://furtheragent.fennecmomo.top` 和 WSS。升级时保留原固定 IP 对应的身份、配对和局域网信任记录。HTTPS 不可用时不会自动退回明文。中继的 HTTP 入口可能仍在服务旧客户端，更新两端后再考虑调整服务器入口。
+
+上线时分别检查 `/health`、WebSocket 配对和只读打开会话。配对与留言接口应直接返回结果，客户端不会跟随重定向。使用 HTTPS 时中继仍然可见转发内容。
 
 ## 本机临时启动验证
 
@@ -38,22 +40,14 @@ HTTPS 健康检查成功只证明普通 HTTP 路由可达；还要让接入端�
 
 部署完成后：
 
-- HTTPS 入口可继续供支持配置地址的旧版客户端使用。
+- HTTPS 入口供新版客户端和接入端使用，使用相同域名的旧版也可继续连接。
 - `HERMES_API_URL` 是接入端访问 Hermes 的本机 API 地址，通常为 `http://127.0.0.1:8642`。Hermes API key 只用于这一段。
 
 ## 公网 HTTP IP 直连
 
-将现有中继的监听参数改为下例，并在服务器防火墙和云安全组开放对应的 TCP 端口。`0.0.0.0` 包含本机回环，原 Cloudflare Tunnel 仍可将请求转发到同一进程的 `127.0.0.1:47320`。部署模板默认只监听回环。保留原运行用户和 `FURTHERAGENT_MAILBOX_ROOT` 配置，继续使用原留言数据目录。
+旧版本可能直接访问公网固定 IP，此时配对和中继转发使用明文。新部署只需将受信任的 HTTPS 入口转发到回环监听，无需开放公网 HTTP 端口。保留现有运行用户和 `FURTHERAGENT_MAILBOX_ROOT`，继续使用原留言数据目录。
 
-```bash
-./FurtherAgent.Server --urls http://0.0.0.0:47320
-```
-
-从服务器外访问 `http://175.24.131.154:47320/health`。返回正常后，更新接入端和客户端，用原配对码连接并加载一次只读会话列表，验证 WebSocket 可用。
-
-B 沿用已有的 `FURTHERAGENT_IDENTITY_FILE`，保持原授权码。默认身份文件也会查找从旧 Cloudflare 入口迁移的同名身份。HTTPS 与 HTTP 两个入口可以共用同一个中继进程。HTTP 配对和中继转发使用明文，公网 P2P 成功后的数据通道仍加密。
-
-已有版本的中继支持 HTTP 和 WebSocket。开启这个入口时，关键变化是服务器监听和更新使用 HTTP 的 A、B 端。使用本包可以同步更新中继版本。
+迁移时沿用已有的 `FURTHERAGENT_IDENTITY_FILE` 或默认身份，逐步升级接入端与客户端。用原配对码连接，加载一次只读会话列表并检查留言状态。确认所有使用方都已迁移后，再安排收回原公网 HTTP 入口。
 
 ## 可选持久服务
 

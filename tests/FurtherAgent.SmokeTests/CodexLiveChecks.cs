@@ -79,11 +79,16 @@ internal static class CodexLiveChecks
         check(start["method"]?.ToString() == "turn/start" && start["params"]?["threadId"]?.ToString() == Id, "idle Codex input starts a turn on the existing server");
         object turn = new { id = Turn, status = "inProgress", items = Array.Empty<object>() };
         await ReplyAsync(start, new { turn });
+        var retrying = new TaskCompletionSource<SessionView>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.Changed += v => { if (v.StatusDetail?.Contains("正在重试") == true) retrying.TrySetResult(v); };
         await NotifyAsync("turn/started", new { threadId = Id, turn });
+        await NotifyAsync("error", new { threadId = Id, turnId = Turn, willRetry = true, error = new { message = "request timed out" } });
+        check((await retrying.Task.WaitAsync(ct)).Status == "active", "transient timeout is shown as retrying without terminal failure");
         await NotifyAsync("item/agentMessage/delta", new { threadId = Id, turnId = Turn, itemId = "answer", delta = "第一段" });
         await NotifyAsync("item/agentMessage/delta", new { threadId = Id, turnId = Turn, itemId = "answer", delta = "第二段" });
         await submit;
         var active = await streamed.Task.WaitAsync(ct);
+        check(active.StatusDetail is null, "resumed output clears the retry notice");
         check(active.TurnId == Turn && active.CanStop == true && active.Messages.Last().Text == "第一段第二段",
             "native deltas update the live reply and retain the active turn identity");
 
@@ -128,5 +133,14 @@ internal static class CodexLiveChecks
             "permission settings change is scoped to the original idle thread");
         await ReplyAsync(settings, new { });
         await configure;
+        var failed = new TaskCompletionSource<SessionView>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.Changed += v => { if (v.Status == "error") failed.TrySetResult(v); };
+        await NotifyAsync("turn/started", new { threadId = Id, turn = new { id = "failed", status = "inProgress", items = Array.Empty<object>() } });
+        await NotifyAsync("error", new { threadId = Id, turnId = "failed", willRetry = false,
+            error = new { message = "unexpected status 401 Unauthorized: missing bearer, url: http://localhost/?token=private" } });
+        await NotifyAsync("turn/completed", new { threadId = Id, turn = new { id = "failed", status = "failed" } });
+        var failure = await failed.Task.WaitAsync(ct);
+        check(failure.StatusDetail?.Contains("登录") == true && !failure.StatusDetail.Contains("private") && !failure.Prompts.Any(),
+            "sparse terminal turn preserves the login explanation without forwarding headers or suggesting an automatic retry");
     }
 }

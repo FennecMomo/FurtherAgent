@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Text.Json.Nodes;
 using FurtherAgent.Core;
 
+using var testProfile = new TestProfile();
 if (args.Contains("--mobile-ui-fixture")) { await MobileUiFixture.RunAsync(); return; }
 if (args.Contains("--speech-checks")) { await SpeechChecks.Run(); return; }
 
@@ -213,6 +214,8 @@ try
         var sessions = Json.Read<SessionInfo[]>(await remote.Peer.CallAsync("sessions", null));
         var view = Json.Read<SessionView>(await remote.Peer.CallAsync("attach", new { id = sessions[0].Id }));
         Check(view.Title == "Test session", "remote session selection");
+        await Reject(() => remote.Peer.CallAsync("send", new { session = "previous", text = "stale" }),
+            "mismatched selection cannot redirect plain sends");
         var update = new TaskCompletionSource<SessionView>(TaskCreationOptions.RunContinuationsAsynchronously);
         remote.Notification += (method, value) => { if (method == "session") update.TrySetResult(Json.Read<SessionView>(value)); };
         await remote.Peer.CallAsync("send", new { text = "transport-test" });

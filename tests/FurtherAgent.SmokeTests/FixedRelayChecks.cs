@@ -4,10 +4,10 @@ internal static class FixedRelayChecks
 {
     public static void Run(Action<bool, string> check)
     {
-        check(RelayEndpoint.IsBuiltIn(RelayEndpoint.Address) && RelayEndpoint.IsBuiltIn(RelayEndpoint.Address + '/'),
+        check(RelayEndpoint.IsBuiltIn(RelayEndpoint.LegacyAddress) && RelayEndpoint.IsBuiltIn(RelayEndpoint.LegacyAddress + '/'),
             "the fixed IP is recognized with or without the default path");
         check(RelayEndpoint.IsBuiltIn("HTTPS://FURTHERAGENT.FENNECMOMO.TOP:443/"),
-            "legacy Cloudflare addresses normalize to the built-in relay");
+            "HTTPS addresses normalize to the built-in relay");
         check(!RelayEndpoint.IsBuiltIn("https://relay.example") &&
             !RelayEndpoint.IsBuiltIn(RelayEndpoint.Address + "/other") &&
             !RelayEndpoint.IsBuiltIn(RelayEndpoint.LegacyAddress + "/?other=1"),
@@ -26,8 +26,15 @@ internal static class FixedRelayChecks
             Environment.SetEnvironmentVariable(identityDirectoryKey, directory.FullName);
             Environment.SetEnvironmentVariable(trustDirectoryKey, directory.FullName);
 
-            string directAddress = new Uri(RelayEndpoint.Address).AbsoluteUri;
-            string legacyAddress = new Uri(RelayEndpoint.LegacyAddress).AbsoluteUri;
+            string directAddress = new Uri(RelayEndpoint.LegacyAddress).AbsoluteUri;
+            string legacyAddress = new Uri(RelayEndpoint.Address).AbsoluteUri;
+            using var defaultRelay = new RegistryClient(RelayEndpoint.Address);
+            using var savedRelay = new RegistryClient(directAddress);
+            check(defaultRelay.TransportAddress.Scheme == "https" && savedRelay.TransportAddress == defaultRelay.TransportAddress &&
+                savedRelay.ServerIdentity == directAddress && defaultRelay.ServerIdentity == directAddress,
+                "built-in profiles use HTTPS for transport while keeping their stable identity");
+            using var savedMailbox = new MailboxClient(directAddress, new("fixture", "fixture", "placeholder", "controller"));
+            check(savedMailbox.Server == legacyAddress, "a saved controller mailbox uses the secure endpoint");
             const string device = "fixture device";
             string directPath = DeviceIdentity.DefaultPath(directAddress, device);
             string legacyPath = DeviceIdentity.DefaultPath(legacyAddress, device);
@@ -38,12 +45,12 @@ internal static class FixedRelayChecks
             check(resolvedPath == legacyPath && DeviceIdentity.Code(DeviceIdentity.LoadOrCreate(resolvedPath)) == legacyCode && !File.Exists(directPath),
                 "switching from HTTPS reuses the original identity without creating another file");
             using var mailbox = new MailboxAgentAccount(device, legacyAddress, legacyPath).Open();
-            check(mailbox.Server == directAddress && mailbox.Binding.Code == legacyCode,
-                "an existing Agent mailbox account uses the fixed relay and keeps its device identity");
+            check(mailbox.Server == legacyAddress && mailbox.Binding.Code == legacyCode,
+                "an existing Agent mailbox account uses HTTPS and keeps its device identity");
 
             _ = DeviceIdentity.LoadOrCreate(directPath);
-            check(DeviceIdentity.DefaultPath(directAddress, device) == directPath,
-                "an already switched device keeps its existing fixed-IP identity");
+            check(DeviceIdentity.DefaultPath(defaultRelay.ServerIdentity, device) == directPath,
+                "the HTTPS transport keeps a device's existing fixed-IP identity");
             string customPath = Path.Combine(directory.FullName, "custom.identity");
             Environment.SetEnvironmentVariable(identityFileKey, customPath);
             check(DeviceIdentity.DefaultPath(directAddress, device) == customPath, "an explicit identity file takes precedence");

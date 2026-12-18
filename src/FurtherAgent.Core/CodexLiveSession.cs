@@ -18,6 +18,15 @@ internal sealed class CodexLiveSession : IAsyncDisposable
     private JsonObject settings = [];
     private Task? earlierHistory;
     private int deltaPending;
+    private bool waitingForTurn;
+    private string? retryingTurn;
+    internal bool ReadyForReset
+    {
+        get
+        {
+            lock (gate) return thread is not null && !waitingForTurn && CodexRecovery.CanReplaceLiteChat(View());
+        }
+    }
 
     public event Action<SessionView>? Changed;
     public event Action<string>? Faulted;
@@ -113,7 +122,9 @@ internal sealed class CodexLiveSession : IAsyncDisposable
         var prompts = projected.Prompts.Concat(requests.Values.Select(value => value.Prompt)).DistinctBy(p => p.Id).ToList();
         var recovery = CodexRecovery.Pending(latest, status);
         if (recovery is not null && prompts.All(p => p.Id != recovery.Id)) prompts.Add(recovery);
-        string detail = CodexRecovery.ErrorText(latest?["error"]);
+        string detail = status == "active" && retryingTurn is not null && retryingTurn == ActiveTurnId
+            ? "正在重试模型请求，请勿重复发送。"
+            : status == "error" ? CodexRecovery.TurnDetail(latest) : "";
         return projected with
         {
             Id = id, Title = title.Length == 0 ? "Codex 会话" : title, Status = status,
@@ -190,7 +201,11 @@ internal sealed class CodexLiveSession : IAsyncDisposable
                 if (turnId.Length == 0) return false;
                 var previous = FindTurn(turnId);
                 if (method == "turn/started" && previous is not null) return false;
+                if (!bootstrap) waitingForTurn = false;
                 var turn = (JsonObject)nativeTurn.DeepClone();
+                if (turnId == retryingTurn) retryingTurn = null;
+                if (Text(turn["status"]) == "failed" && turn["error"] is null && previous?["error"] is { } priorError)
+                    turn["error"] = priorError.DeepClone();
                 if (previous?["items"] is JsonArray existing) MergeTurnItems(turn, existing);
                 turn["items"] ??= new JsonArray();
                 if (previous is null) Turns.Add(turn);
@@ -219,7 +234,9 @@ internal sealed class CodexLiveSession : IAsyncDisposable
             case "item/commandExecution/outputDelta":
                 return !bootstrap && ApplyDelta(args, "commandExecution", "aggregatedOutput");
             case "error":
-                if (FindTurn(Text(args["turnId"])) is not JsonObject failed) return false;
+                if (FindTurn(Text(args["turnId"])) is not JsonObject failed || Text(failed["status"]) != "inProgress") return false;
+                retryingTurn = args["willRetry"] is JsonValue flag && flag.TryGetValue<bool>(out var retry) && retry
+                    ? Text(args["turnId"]) : null;
                 failed["error"] = args["error"]?.DeepClone();
                 return true;
             default:
@@ -254,6 +271,7 @@ internal sealed class CodexLiveSession : IAsyncDisposable
             turn["items"] is not JsonArray items) return false;
         string itemId = Text(args["itemId"]);
         if (itemId.Length == 0) return false;
+        if (retryingTurn == Text(args["turnId"])) retryingTurn = null;
         var item = items.OfType<JsonObject>().FirstOrDefault(i => Text(i["id"]) == itemId);
         if (item is null)
         {
@@ -267,8 +285,12 @@ internal sealed class CodexLiveSession : IAsyncDisposable
     public async Task SendAsync(string text, CancellationToken ct, bool questionReply = false)
     {
         SessionView view;
-        lock (gate) view = View();
-        if (!view.CanSend) throw new IOException("当前 Codex 会话暂不可发送，请等待状态同步。");
+        lock (gate)
+        {
+            view = View();
+            if (!view.CanSend) throw new IOException("当前 Codex 会话暂不可发送，请等待状态同步。");
+            if (view.TurnId is null) waitingForTurn = true;
+        }
         string messageId = Guid.NewGuid().ToString("D");
         var input = new[] { new { type = "text", text, text_elements = Array.Empty<object>() } };
         string method = view.TurnId is null ? "turn/start" : "turn/steer";
@@ -281,7 +303,12 @@ internal sealed class CodexLiveSession : IAsyncDisposable
             await CodexSubmissionReceipt.WaitAsync(connection.CallAsync(method, args, ct),
                 () => { lock (gate) return CodexSubmissionReceipt.Contains(thread, messageId); }, ct);
         }
-        catch (IOException ex) when (ex is not CodexAppServerRequestException and not SubmissionUncertainException && !ct.IsCancellationRequested)
+        catch (CodexAppServerRequestException)
+        {
+            lock (gate) waitingForTurn = false;
+            throw;
+        }
+        catch (IOException ex) when (ex is not SubmissionUncertainException && !ct.IsCancellationRequested)
         {
             throw new SubmissionUncertainException("Codex 发送回执未确认。请先核对原会话，避免重复提交。", ex);
         }

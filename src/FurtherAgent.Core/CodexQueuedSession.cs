@@ -101,7 +101,7 @@ internal sealed class CodexQueuedSession : IAsyncDisposable
             ? turnStatus == "interrupted" && HasTerminalTime(latest) ? "消息已进入 Codex 队列。若队列因上一次停止而暂停，可在 Codex 桌面继续。"
                 : "有消息在 Codex 队列中等待处理。"
             : status == "codexStatePending" ? "正在核对原会话的执行结果。"
-                : CodexRecovery.ErrorText(latest?["error"]);
+                : CodexRecovery.TurnDetail(latest);
         if (string.IsNullOrEmpty(detail)) detail = "支持向原会话发送消息。停止和审批请在 Codex 桌面操作。";
         var recovery = active || hasQueuedInput ? null : CodexRecovery.Pending(latest, status);
         return new(saved with

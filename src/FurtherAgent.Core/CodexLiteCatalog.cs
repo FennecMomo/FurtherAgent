@@ -13,6 +13,8 @@ internal sealed class CodexLiteCatalog(string home)
         : [];
 
     public SessionInfo[] Sessions() => Read().Select(x => x.Session).ToArray();
+    public SessionInfo? FindRequest(string id, string cwd) => Read().FirstOrDefault(s =>
+        s.Request == id && CodexWorkspaces.SamePath(s.Session.Cwd, cwd))?.Session;
 
     public WorkspaceInfo[] Workspaces()
     {
@@ -40,6 +42,28 @@ internal sealed class CodexLiteCatalog(string home)
         var slots = Read();
         var current = slots.FirstOrDefault(s => CodexWorkspaces.SamePath(s.Session.Cwd, cwd));
         if (current is not null && (!reset || current.Request == request)) return current.Session;
+        if (reset)
+        {
+            if (!Guid.TryParseExact(request, "N", out _)) throw new ArgumentException("新会话请求 ID 无效。");
+            // Retrying a delayed reset after a newer one must never reactivate a retired conversation.
+            var marker = Path.Combine(home, "furtheragent", "create-requests", request + ".previous");
+            Directory.CreateDirectory(Path.GetDirectoryName(marker)!);
+            string previous = current?.Session.Id ?? "";
+            if (File.Exists(marker))
+            {
+                if (await File.ReadAllTextAsync(marker, ct) != previous)
+                    throw new IOException("此工作区已切换对话，请重新选择工作区。");
+            }
+            else
+            {
+                // Requests made before predecessor markers were introduced
+                // may already refer to a different, retired thread.
+                if (File.Exists(Path.ChangeExtension(marker, ".json")))
+                    throw new IOException("此新建请求已使用，请重新选择工作区。");
+                await File.WriteAllTextAsync(marker + ".tmp", previous, ct);
+                File.Move(marker + ".tmp", marker);
+            }
+        }
         string title = Path.GetFileName(cwd);
         var created = await new CodexWorkspaces(home).CreateAsync(request, title.Length == 0 ? cwd : title, cwd, ct);
         var next = slots.Where(x => x != current).Prepend(new Slot(request, created));

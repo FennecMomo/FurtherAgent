@@ -44,6 +44,8 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     public event Action<string>? Faulted;
     public event Action<SessionCompletion>? Completed;
     internal bool ReportsCompletion => live is not null || savedQueue is not null;
+    internal CodexLiteCatalog? LiteCatalog => lite;
+    internal bool ReadyForLiteReset => lite is not null && live?.ReadyForReset == true;
     public void SetObserved(bool value)
     {
         observed = value;
@@ -515,7 +517,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
                 };
                 if (!string.IsNullOrWhiteSpace(content))
                 {
-                    string? detail = kind is "userMessage" or "steeringUserMessage" or "agentMessage" or "contextCompaction" ? null : item?.ToJsonString();
+                    string? detail = kind is "userMessage" or "steeringUserMessage" or "agentMessage" or "contextCompaction" or "error" ? null : item?.ToJsonString();
                     if (detail?.Length > 20000) detail = detail[..20000] + "\n[详情截断]";
                     var entry = new ChatEntry(kind is "userMessage" or "steeringUserMessage" ? "你" : kind == "agentMessage" ? "Codex" : kind == "reasoning" ? "推理摘要" : kind is "contextCompaction" or "error" ? "系统" : "工具", content.Length > 20000 ? content[..20000] + "\n[输出截断，请在桌面查看全文]" : content, detail);
                     messages.Add(entry);
@@ -533,7 +535,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         string runtime = Text(s["threadRuntimeStatus"]?["type"]);
         var recovery = CodexRecovery.Pending(latest, runtime);
         if (recovery is not null) prompts.Add(recovery);
-        string detailText = CodexRecovery.ErrorText(latest?["error"]);
+        string detailText = CodexRecovery.TurnDetail(latest);
         return new(Text(s["id"]), Text(s["title"]), Text(s["cwd"]), runtime == "systemError" ? "error" : runtime,
             last is null ? null : Text(last["turnId"]), messages, prompts,
             StatusDetail: recovery?.Detail ?? (detailText.Length == 0 ? null : detailText),

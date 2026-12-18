@@ -28,7 +28,7 @@ internal sealed class CodexLiveConnection(string? liteHome = null) : ICodexMetad
             reader = ReadLinesAsync(child.StandardOutput, lifetime.Token);
         }
         else await OpenSocketAsync(endpoint, ct);
-        await CallAsync("initialize", new { clientInfo = new { name = "furtheragent", title = "FurtherAgent", version = "0.18.7" },
+        await CallAsync("initialize", new { clientInfo = CodexAppServer.ClientInfo,
             capabilities = new { experimentalApi = true } }, ct);
         await WriteAsync(Json.Node(new { method = "initialized" }), ct);
     }

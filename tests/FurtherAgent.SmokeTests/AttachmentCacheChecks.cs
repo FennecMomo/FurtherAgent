@@ -20,6 +20,9 @@ internal static class AttachmentCacheChecks
                   "Same filenames are isolated across connections and sessions");
             check(cache.Find(DownloadedAttachments.Key("device-a", "session-a", file with { Version = "v2" })) is null,
                   "New remote version requires a fresh download");
+            File.WriteAllText(path, "xyz");
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-2));
+            check(cache.Find(key) is null, "A same-length local edit invalidates a saved attachment");
             File.WriteAllText(path, "truncated");
             check(cache.Find(key) is null, "Changed local size is not reused");
             File.Delete(path);

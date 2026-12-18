@@ -28,7 +28,13 @@ These commands only use the independent persistent mailbox. Reading counts never
                 var accounts = new List<object>();
                 if (Directory.Exists(MailboxAgentAccount.DirectoryPath))
                     foreach (var path in Directory.EnumerateFiles(MailboxAgentAccount.DirectoryPath, "*.json"))
-                        try { var a = MailboxAgentAccount.Read(path); accounts.Add(new { a.Name, a.Server, accountFile = path }); } catch (IOException) { }
+                        try
+                        {
+                            var entry = MailboxAgentAccount.Read(path);
+                            string server = RelayEndpoint.IsBuiltIn(entry.Server) ? RelayEndpoint.Address + "/" : entry.Server;
+                            accounts.Add(new { entry.Name, server, accountFile = path });
+                        }
+                        catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException or UnauthorizedAccessException) { }
                 Emit("mailbox-accounts", accounts); return 0;
             }
             if (command is not ("setup" or "status" or "read" or "reply" or "mark-read")) throw new ArgumentException("未知留言命令。" + Help);
@@ -47,10 +53,11 @@ These commands only use the independent persistent mailbox. Reading counts never
                 string identity = Path.GetFullPath(Required("identity-file"));
                 if (!File.Exists(identity)) throw new IOException("请指定已有接入端身份文件；不会自动创建或更换设备身份。");
                 var uri = new Uri(Required("server").TrimEnd('/') + '/');
-                if (!RegistryClient.IsSupportedAddress(uri) || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0)
+                if (!RegistryClient.IsSupportedAddress(uri))
                     throw new ArgumentException("请填写不含凭据、查询或片段的 HTTPS 中继地址，或使用 http://IP:端口 直连中继。");
                 _ = DeviceIdentity.LoadOrCreate(identity);
-                string accountFile = MailboxAgentAccount.Register(Required("name"), uri.AbsoluteUri, identity);
+                using var registry = new RegistryClient(uri.AbsoluteUri);
+                string accountFile = MailboxAgentAccount.Register(Required("name"), registry.ServerIdentity, identity);
                 Emit("mailbox-account", new { accountFile }); return 0;
             }
             var account = MailboxAgentAccount.Read(Required("account-file"));

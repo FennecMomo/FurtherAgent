@@ -25,7 +25,7 @@ public static class LanTrustStore
         && value.Token is { Length: 64 } && value.Token.All(Uri.IsHexDigit);
     public static LanPairing? Load(string server, string code)
     {
-        string legacy = RelayEndpoint.LegacyAddress + '/';
+        string legacy = RelayEndpoint.Address + '/';
         return LoadFrom(server, code) ?? (RelayEndpoint.IsBuiltIn(server) && server != legacy ? LoadFrom(legacy, code) : null);
     }
 
