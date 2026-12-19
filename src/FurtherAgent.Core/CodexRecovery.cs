@@ -15,13 +15,14 @@ public static class CodexRecovery
     {
         if (error is null) return "";
         var obj = error as JsonObject;
-        var info = obj?["errorInfo"] ?? obj?["codexErrorInfo"] ?? obj?["codex_error_info"];
+        if (obj?["error"] is JsonObject nested && obj["message"] is null) obj = nested;
+        var info = obj?["errorInfo"] ?? obj?["codexErrorInfo"] ?? obj?["codex_error_info"] ?? obj?["code"];
         string code = CodexDesktopAdapter.Text(info);
         string message = CodexDesktopAdapter.Text(obj?["message"] ?? error as JsonValue).Trim();
         // CLI errors may include a request URL, headers and trace identifiers.
         // Use a short actionable explanation instead of transporting those details.
-        string http = "";
-        if (info is JsonObject fields)
+        string http = CodexDesktopAdapter.Text(obj?["httpStatusCode"] ?? obj?["http_status_code"]);
+        if (http.Length == 0 && info is JsonObject fields)
         {
             foreach (var field in fields.Select(f => f.Value).OfType<JsonObject>().Prepend(fields))
             {
@@ -30,14 +31,26 @@ public static class CodexRecovery
             }
         }
         bool Has(string fragment) => message.Contains(fragment, StringComparison.OrdinalIgnoreCase);
-        if (http == "401" || code == "unauthorized" || Has("401 Unauthorized") || Has("missing bearer") || Has("not logged in"))
+        if (code == "refresh_token_reused" || Has("refresh_token_reused") || Has("refresh token was already used") ||
+            Has("refresh token has already been used"))
+            return "Codex 登录过期，续期凭据已被使用。请在电脑上重新登录 Codex 后再试。";
+        if (code is "token_expired" or "refresh_token_expired" or "refresh_token_revoked" ||
+            Has("token has expired") || Has("token could not be refreshed") || Has("refresh token was revoked"))
+            return "Codex 登录已过期，无法自动续期。请在电脑上重新登录 Codex 后再试。";
+        if (http == "401" || Has("401 Unauthorized"))
+            return "Codex 登录失效或尚未登录（HTTP 401）。请在电脑上检查 Codex 登录后再发送。";
+        if (code == "unauthorized" || Has("missing bearer") || Has("not logged in"))
             return "Codex 登录失效或尚未登录。请在接入端电脑上检查此会话使用的账号，完成登录后再发送。";
         if (http == "403" || Has("403 Forbidden"))
-            return "模型服务拒绝了请求。请检查账号权限、模型可用性和接入端的网络。";
+            return "模型服务拒绝了请求（HTTP 403）。请检查账号权限、模型可用性和接入端的网络。";
         if (code != "usageLimitExceeded" && (http == "429" || Has("429 Too Many Requests")))
-            return "模型请求受到限制。请检查额度，或稍后再试。";
+            return "模型请求受到限制（HTTP 429）。请检查额度，或稍后再试。";
         if (code is "requestTimeout" or "responseStreamDisconnected" || Has("timed out") || Has("request timeout") || Has("stream disconnected"))
             return "接入端与模型服务的连接超时或中断。请检查电脑网络，核对已有回复后再继续。";
+        if (code is "contextWindowExceeded" or "context_length_exceeded" || Has("exceeds the context window") || Has("context length exceeded"))
+            return "会话内容超过模型的上下文上限。请缩短消息或新建对话后再试。";
+        if (code is "model_not_found" or "unsupported_model" || Has("model is not supported") || Has("model is not available"))
+            return "所选模型不可用或当前账号无权使用。请在模型设置中选择其他可用模型。";
         string hint = code switch
         {
             "usageLimitExceeded" => "模型使用额度已达上限。请等待额度恢复，或在模型设置中选择仍可用的模型，再手动继续任务。",
@@ -47,16 +60,26 @@ public static class CodexRecovery
             _ => ""
         };
         if (hint.Length > 0) return hint;
-        if (Has("authorization:") || Has("bearer ") || Has("token=") || Has("api_key") || Has("sk-"))
+        if (Has("authorization") || Has("bearer ") || Has("token=") || Has("_token") || Has("token:") || Has("token\"") ||
+            Has("access token") || Has("refresh token") || Has("api_key") || Has("api-key") || Has("api key") ||
+            Has("apikey") || Has("sk-") || Has("cookie") || Has("password") || Has("secret") || Has("eyJ"))
             return "模型请求失败。请在接入端电脑上检查登录和服务配置。";
+        // Diagnostic trailers can contain request addresses, private headers and identifiers.
+        foreach (var marker in new[] { "\n", "\r", "https://", "http://", "wss://", "ws://", "url:", "request id:", "request_id:", "cf-ray:", "headers:" })
+            if (message.IndexOf(marker, StringComparison.OrdinalIgnoreCase) is int pos && pos >= 0)
+                message = message[..pos].TrimEnd(' ', ',', ';', '，');
+        if (message.Length == 0 && http.Length == 3 && http.All(char.IsAsciiDigit))
+            return $"模型服务返回 HTTP {http}。请检查服务状态和账号权限。";
         if (message.Length <= 512) return message;
         return message[..(char.IsHighSurrogate(message[511]) ? 511 : 512)] + "…";
     }
     internal static string TurnDetail(JsonNode? turn)
     {
         if (turn is not JsonObject || CodexDesktopAdapter.Text(turn["status"]) is "completed" or "interrupted") return "";
-        return ErrorText(turn["error"] ?? (turn["items"] as JsonArray)?.LastOrDefault(i =>
-            i is JsonObject && CodexDesktopAdapter.Text(i["type"]) == "error"));
+        string reason = ErrorText(turn["error"]);
+        if (reason.Length > 0) return reason;
+        return ErrorText((turn["items"] as JsonArray)?.LastOrDefault(i =>
+            i is JsonObject && CodexDesktopAdapter.Text(i["type"]) == "error" && i["willRetry"]?.ToString() != "true"));
     }
     public static PendingPrompt? Pending(JsonNode? latest, string runtime)
     {

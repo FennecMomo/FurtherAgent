@@ -83,7 +83,7 @@ internal sealed class ConnectionPage : ContentPage
         var services = Card("设备服务",
             App.Lite ? Ui.Text("专属 Codex CLI 连接", 13) : Action("离线留言", "会话", () => home.OpenMailboxAsync(editing), maintenanceMessage),
             Action("语音设置", "语音设置", () => Navigation.PushAsync(new SpeechSettingsPage()), maintenanceMessage),
-            Action("会话完成通知", "语音设置", () => { CompletionNotifications.OpenSettings(); return Task.CompletedTask; }, maintenanceMessage),
+            Action("会话结果通知", "语音设置", () => { CompletionNotifications.OpenSettings(); return Task.CompletedTask; }, maintenanceMessage),
             notificationStatus);
         var maintenance = Card("应用与维护",
             Action("检查应用更新", "检查更新", () => Navigation.PushAsync(new UpdatePage()), maintenanceMessage),

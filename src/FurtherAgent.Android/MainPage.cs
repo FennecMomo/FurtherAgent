@@ -64,6 +64,9 @@ public sealed partial class MainPage : ContentPage
         Ui.TextTheme(emptyTitle); Ui.TextTheme(emptyHint);
         var details = TextAction("详情 ›", ShowNoticeAsync);
         SemanticProperties.SetDescription(details, "查看会话状态详情");
+        var readNotice = new TapGestureRecognizer();
+        readNotice.Tapped += async (_, _) => await ShowNoticeAsync();
+        noticeText.GestureRecognizers.Add(readNotice);
         noticeText.VerticalTextAlignment = TextAlignment.Center;
         noticeText.MaxLines = 2;
         noticeText.LineBreakMode = LineBreakMode.TailTruncation;
@@ -336,7 +339,8 @@ public sealed partial class MainPage : ContentPage
         var origin = session;
         string? id = origin.View?.Id;
         bool chooseWorkspace = App.Lite && origin.View?.Status == "readOnly";
-        if (!await DisplayAlertAsync(notice.Summary, notice.Detail, chooseWorkspace ? "选择工作区" : "刷新状态", "关闭") ||
+        string heading = origin.View is { } view && SessionNotice.IsFailure(view.Status) ? "执行异常" : notice.Summary;
+        if (!await DisplayAlertAsync(heading, notice.Detail, chooseWorkspace ? "选择工作区" : "刷新状态", "关闭") ||
             session != origin || origin.View?.Id != id || !origin.Connected) return;
         if (chooseWorkspace) await ChooseLiteWorkspaceAsync();
         else await Act(origin.RefreshAsync);

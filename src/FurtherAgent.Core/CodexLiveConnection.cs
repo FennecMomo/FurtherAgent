@@ -66,7 +66,7 @@ internal sealed class CodexLiveConnection(string? liteHome = null) : ICodexMetad
             await WriteAsync(Json.Node(new { id, method, @params = args }), deadline.Token);
             var received = await reply.Task.WaitAsync(deadline.Token);
             if (received["error"] is { } error)
-                throw new CodexAppServerRequestException(method, CodexDesktopAdapter.Text(error["message"]), error["code"]?.GetValue<int>());
+                throw new CodexAppServerRequestException(method, CodexRecovery.ErrorText(error), error["code"]?.GetValue<int>());
             return received["result"] ?? throw new IOException("共享 Codex App Server 返回了空结果。");
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && !lifetime.IsCancellationRequested)

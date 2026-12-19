@@ -16,6 +16,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     private static IReadOnlyList<SessionInfo> Sorted(JsonNode? node) => Json.Read<SessionInfo[]>(node).OrderByDescending(s => s.SortTime).ThenBy(s => s.Id).ToArray();
     private void Accept(SessionView incoming, bool reset = false)
     {
+        var previous = latest;
         if (incoming.Id != View?.Id || incoming.CanConfigure != View?.CanConfigure || incoming.CanSteer != View?.CanSteer ||
             incoming.Model is { } model && Settings is { } settings && settings.Model != model)
             Settings = null;
@@ -28,6 +29,12 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
         if (reset || !readingOlder) { View = incoming; readingOlder = false; }
         else if (View is { } current) View = incoming with { Messages = current.Messages, History = current.History };
         if (cache is not null) _ = cache.SaveLatestAsync(cacheScope, incoming);
+        // Pre-0.18.10 Lite hosts only publish snapshots for the selected chat.
+        // An initial attach, cached view or refresh of an old failure is not a new result.
+        if (Agent is { DedicatedChat: true, CanReportFailures: false } && !reset && previous?.Id == incoming.Id &&
+            SessionNotice.IsFailure(incoming.Status) && previous.Status is "active" or "running" or "inProgress" or "in_progress")
+            Failed?.Invoke(new SessionFailure(Guid.NewGuid().ToString("N"), incoming.Id, previous.TurnId ?? "",
+                CodexRecovery.ErrorText(Json.Node(incoming.StatusDetail ?? ""))));
     }
     private async Task NegotiateAsync(RpcPeer peer)
     {
@@ -77,8 +84,16 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     }
     public event Action? Changed;
     public event Action<SessionCompletion>? Completed;
+    public event Action<SessionFailure>? Failed;
     private readonly HashSet<string> seenCompletions = [];
     private readonly Queue<string> completionOrder = new();
+    private bool RememberResult(string key)
+    {
+        if (!seenCompletions.Add(key)) return false;
+        completionOrder.Enqueue(key);
+        if (completionOrder.Count > 512) seenCompletions.Remove(completionOrder.Dequeue());
+        return true;
+    }
     private readonly HashSet<(string Scope, string Session)> uncertainSends = [];
     public AgentSettings? Settings { get; private set; }
     public AgentInfo? Agent { get; private set; }
@@ -137,10 +152,19 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
                 dispatch(() =>
                 {
                     if (remote != owner || string.IsNullOrWhiteSpace(completion.EventId)
-                        || string.IsNullOrWhiteSpace(completion.SessionId) || !seenCompletions.Add(completion.EventId)) return;
-                    completionOrder.Enqueue(completion.EventId);
-                    if (completionOrder.Count > 512) seenCompletions.Remove(completionOrder.Dequeue());
+                        || string.IsNullOrWhiteSpace(completion.SessionId) || !RememberResult("success:" + completion.EventId)) return;
                     Completed?.Invoke(completion);
+                });
+                return;
+            }
+            if (method == "session-failed" && node is not null)
+            {
+                var failure = Json.Read<SessionFailure>(node);
+                dispatch(() =>
+                {
+                    if (remote != owner || string.IsNullOrWhiteSpace(failure.EventId) || string.IsNullOrWhiteSpace(failure.SessionId) ||
+                        string.IsNullOrWhiteSpace(failure.TurnId) || !RememberResult("failure:" + failure.SessionId + ":" + failure.TurnId)) return;
+                    Failed?.Invoke(failure with { Detail = CodexRecovery.ErrorText(Json.Node(failure.Detail ?? "")) });
                 });
                 return;
             }

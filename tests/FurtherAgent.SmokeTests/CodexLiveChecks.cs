@@ -33,6 +33,8 @@ internal static class CodexLiveChecks
             if (view.Prompts.Count > 0) approval.TrySetResult(view);
         };
         controller.Completed += item => finished.TrySetResult(item);
+        var failures = new System.Collections.Concurrent.ConcurrentQueue<SessionFailure>();
+        controller.Failed += failures.Enqueue;
         var attach = controller.AttachAsync($"ws://127.0.0.1:{port}/", ct);
         var web = await (await server.GetContextAsync().WaitAsync(ct)).AcceptWebSocketAsync(null);
         using var socket = web.WebSocket;
@@ -123,6 +125,7 @@ internal static class CodexLiveChecks
         await NotifyAsync("turn/completed", new { threadId = Id, turn = new { id = Turn, status = "completed", items = Array.Empty<object>() } });
         var completion = await finished.Task.WaitAsync(ct);
         check(completion.SessionId == Id && completion.TurnId == Turn, "completion notification uses the authoritative live turn event");
+        check(failures.IsEmpty, "history, transient retries and restored output never emit a failure");
 
         var configure = controller.ConfigurePermissionsAsync(":workspace", ct);
         var settings = await ReadAsync();
@@ -142,5 +145,16 @@ internal static class CodexLiveChecks
         var failure = await failed.Task.WaitAsync(ct);
         check(failure.StatusDetail?.Contains("登录") == true && !failure.StatusDetail.Contains("private") && !failure.Prompts.Any(),
             "sparse terminal turn preserves the login explanation without forwarding headers or suggesting an automatic retry");
+        check(failures.Single() is { SessionId: Id, TurnId: "failed" } first && first.Detail == failure.StatusDetail,
+            "terminal failure notification agrees with the sanitized session status");
+        var nextFailure = new TaskCompletionSource<SessionFailure>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.Failed += f => { if (f.TurnId == "again") nextFailure.TrySetResult(f); };
+        await NotifyAsync("turn/completed", new { threadId = Id, turn = new { id = "failed", status = "failed" } });
+        await NotifyAsync("turn/completed", new { threadId = Id, turn = new { id = "cancel", status = "interrupted" } });
+        await NotifyAsync("turn/completed", new { threadId = Id, turn = new { id = "again", status = "failed",
+            error = new { message = "Your access token could not be refreshed because your refresh token was already used." } } });
+        var second = await nextFailure.Task.WaitAsync(ct);
+        check(failures.Count == 2 && second.Detail.Contains("已被使用") && second.EventId != failures.First().EventId,
+            "duplicate turn callbacks and interruptions are silent while a new failed turn has its own reason");
     }
 }

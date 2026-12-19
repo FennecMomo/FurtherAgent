@@ -1,6 +1,7 @@
 using Android.App;
 using Android.Content;
 using FurtherAgent.Core;
+using FurtherAgent.Mobile;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -13,8 +14,9 @@ internal static class CompletionNotifications
     public static string? PendingMailbox { get; private set; }
     private const string OpenAction = "top.fennecmomo.furtheragent.OPEN_COMPLETION";
     private const string ConnectionExtra = "completion-connection", SessionExtra = "completion-session";
+    private const string FailureExtra = "completion-failed";
     private const string AskedKey = "completion-notifications-permission-asked";
-    public sealed record Target(string ConnectionId, string SessionId);
+    public sealed record Target(string ConnectionId, string SessionId, bool Failed);
     public static MainPage? CurrentPage { get; set; }
     public static bool Foreground { get; set; }
     public static Target? Pending { get; private set; }
@@ -24,8 +26,8 @@ internal static class CompletionNotifications
 
     private static void EnsureChannel()
     {
-        Manager.CreateNotificationChannel(new NotificationChannel(Channel, "会话完成提醒", NotificationImportance.High)
-        { Description = "后台或查看其他会话时，提醒远端任务已完成。" });
+        Manager.CreateNotificationChannel(new NotificationChannel(Channel, "会话结果提醒", NotificationImportance.High)
+        { Description = "后台或查看其他会话时，提醒任务完成或 Lite 执行异常。" });
         Manager.CreateNotificationChannel(new NotificationChannel(MailboxChannel, "新留言提醒", NotificationImportance.High)
         { Description = "留言箱收到新回复时提醒；不会触发远端 Agent 任务。" });
     }
@@ -53,8 +55,8 @@ internal static class CompletionNotifications
         {
             EnsureChannel();
             return Manager.AreNotificationsEnabled() && Manager.GetNotificationChannel(Channel)?.Importance != NotificationImportance.None
-                ? "会话完成提醒已开启；前台正在查看同一会话时不打扰。"
-                : "会话完成提醒未开启，请在系统通知设置中允许通知及会话完成提醒。";
+                ? "会话结果提醒已开启。正在查看的对话会直接显示异常原因。"
+                : "会话结果提醒未开启，请在系统通知设置中允许通知及会话结果提醒。";
         }
     }
 
@@ -66,27 +68,34 @@ internal static class CompletionNotifications
             .AddFlags(ActivityFlags.NewTask));
     }
 
-    public static void Show(string connectionId, string device, SessionCompletion completion)
+    public static void Show(string connectionId, string device, SessionCompletion completion) =>
+        ShowResult(connectionId, completion.SessionId, string.IsNullOrWhiteSpace(completion.Title) ? "会话执行完成" : completion.Title,
+            device + " · 执行完成", null);
+
+    public static void ShowFailure(string connectionId, string device, SessionFailure failure, SessionNotice notice) =>
+        ShowResult(connectionId, failure.SessionId, "执行异常 · " + device, notice.Summary, notice.Detail);
+
+    private static void ShowResult(string connectionId, string sessionId, string title, string summary, string? failure)
     {
-        if (Foreground && CurrentPage?.IsViewingCompletion(connectionId, completion.SessionId) == true) return;
+        if (Foreground && CurrentPage?.IsViewingCompletion(connectionId, sessionId) == true) return;
         try
         {
             EnsureChannel();
             if (!Manager.AreNotificationsEnabled()) return;
-            string tag = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(connectionId + "\n" + completion.SessionId)));
+            string tag = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(connectionId + "\n" + sessionId)));
             var intent = new Intent(Context, typeof(MainActivity)).SetAction(OpenAction)
                 .SetData(global::Android.Net.Uri.Parse("furtheragent://completion/" + tag))
                 .SetFlags(ActivityFlags.ClearTop | ActivityFlags.SingleTop)
-                .PutExtra(ConnectionExtra, connectionId).PutExtra(SessionExtra, completion.SessionId);
+                .PutExtra(ConnectionExtra, connectionId).PutExtra(SessionExtra, sessionId).PutExtra(FailureExtra, failure is not null);
             var open = PendingIntent.GetActivity(Context, 0, intent, PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable);
-            var notification = new Notification.Builder(Context, Channel)
+            var builder = new Notification.Builder(Context, Channel)
                 .SetSmallIcon(global::Android.Resource.Drawable.StatNotifyChat)
-                .SetContentTitle(string.IsNullOrWhiteSpace(completion.Title) ? "会话执行完成" : completion.Title)
-                .SetContentText(device + " · 执行完成")
+                .SetContentTitle(title).SetContentText(summary)
                 .SetContentIntent(open).SetAutoCancel(true).SetCategory(Notification.CategoryStatus)
-                .SetVisibility(NotificationVisibility.Private).Build();
+                .SetVisibility(NotificationVisibility.Private);
+            if (failure is not null) builder.SetStyle(new Notification.BigTextStyle().BigText(failure));
             // Replace a previous completion for the same device/session; never replace the keepalive notification.
-            Manager.Notify(tag, 4201, notification);
+            Manager.Notify(tag, 4201, builder.Build());
         }
         catch { /* Notification delivery must not terminate the connection's event dispatcher. */ }
     }
@@ -126,10 +135,11 @@ internal static class CompletionNotifications
         }
         if (intent?.Action != OpenAction) return;
         string? connection = intent.GetStringExtra(ConnectionExtra), session = intent.GetStringExtra(SessionExtra);
-        intent.RemoveExtra(ConnectionExtra); intent.RemoveExtra(SessionExtra); intent.SetAction(null);
+        bool failed = intent.GetBooleanExtra(FailureExtra, false);
+        intent.RemoveExtra(ConnectionExtra); intent.RemoveExtra(SessionExtra); intent.RemoveExtra(FailureExtra); intent.SetAction(null);
         if (connection is not { Length: 64 } || !connection.All(char.IsAsciiHexDigit)
             || string.IsNullOrWhiteSpace(session) || session.Length > 2048) return;
-        Pending = new(connection, session);
+        Pending = new(connection, session, failed);
         // Activation and the page timer consume this for both existing and cold-start Activities.
     }
 

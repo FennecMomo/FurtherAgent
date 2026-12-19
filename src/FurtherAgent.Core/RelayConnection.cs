@@ -237,10 +237,14 @@ public sealed class DeviceHost : IAsyncDisposable
             int lastIncremental = 0;
             var sync = new SessionSyncEncoder();
             var updates = Channel.CreateBounded<SessionView>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest });
-            var completions = Channel.CreateBounded<SessionCompletion>(new BoundedChannelOptions(128) { FullMode = BoundedChannelFullMode.Wait });
-            // The root stream carries global completion notices once. Mini peers
+            var completions = Channel.CreateBounded<(string Method, object Notice)>(new BoundedChannelOptions(128) { FullMode = BoundedChannelFullMode.Wait });
+            // The root stream carries global result notices once. Mini peers
             // only consume their selected session updates.
-            if (physical) adapter.Completed += completion => { if (!completions.Writer.TryWrite(completion)) socket.Abort(); };
+            if (physical)
+            {
+                adapter.Completed += completion => { if (!completions.Writer.TryWrite(("session-completed", completion))) socket.Abort(); };
+                adapter.Failed += failure => { if (!completions.Writer.TryWrite(("session-failed", failure))) socket.Abort(); };
+            }
             SessionView? newest = null, attachedSnapshot = null;
             adapter.Changed += view =>
             {
@@ -368,7 +372,7 @@ public sealed class DeviceHost : IAsyncDisposable
                 try
                 {
                     await foreach (var completion in completions.Reader.ReadAllAsync(pumping.Token))
-                        await peer.NotifyAsync("session-completed", completion);
+                        await peer.NotifyAsync(completion.Method, completion.Notice);
                 }
                 catch (Exception) { socket.Abort(); }
             });

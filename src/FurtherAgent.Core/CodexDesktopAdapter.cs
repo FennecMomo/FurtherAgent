@@ -27,6 +27,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     private SessionView? savedView;
     private volatile CodexQueuedSession? savedQueue;
     private CodexLiveSession? live;
+    private string? loginId;
     private volatile bool observed = true;
     private sealed class DesktopPipeUnavailable(Exception? cause = null)
         : IOException("无法连接 Codex 桌面。请在 B 上以同一 Windows 用户打开 Codex。", cause);
@@ -38,11 +39,12 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     }
     private CodexDesktopAdapter(string directory, CodexLiteCatalog catalog) : this(directory) => lite = catalog;
     public AgentInfo Info => lite is not null
-        ? new("codex", "Codex Lite", true, "独立 CLI 会话", true, true, CanWorkspaces: true, DedicatedChat: true)
+        ? new("codex", "Codex Lite", true, "独立 CLI 会话", true, true, CanWorkspaces: true, DedicatedChat: true, CanReportFailures: true)
         : new("codex", "Codex 桌面", true, "桌面实时接口与原生消息队列 · 支持远程工作空间和空会话", true, true, CanWorkspaces: true);
     public event Action<SessionView>? Changed;
     public event Action<string>? Faulted;
     public event Action<SessionCompletion>? Completed;
+    public event Action<SessionFailure>? Failed;
     internal bool ReportsCompletion => live is not null || savedQueue is not null;
     internal CodexLiteCatalog? LiteCatalog => lite;
     internal bool ReadyForLiteReset => lite is not null && live?.ReadyForReset == true;
@@ -144,7 +146,8 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         var endpoint = lite is null ? Environment.GetEnvironmentVariable("FURTHERAGENT_CODEX_APP_SERVER_WS_URL") : "stdio";
         if (!string.IsNullOrWhiteSpace(endpoint))
         {
-            if (live is not null && sessionId != id)
+            string? currentLogin = lite is null ? null : CodexLiteLogin.Prepare(home);
+            if (live is not null && (sessionId != id || (loginId != currentLogin && live.ReadyForReset)))
             {
                 await live.DisposeAsync();
                 live = null;
@@ -154,11 +157,13 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
             connected.Changed += view => Changed?.Invoke(view);
             connected.Faulted += error => { if (ReferenceEquals(live, connected)) Faulted?.Invoke(error); };
             connected.Completed += completion => Completed?.Invoke(completion);
+            if (lite is not null) connected.Failed += failure => Failed?.Invoke(failure);
             live = connected;
             try
             {
                 var view = await connected.AttachAsync(endpoint, ct);
                 sessionId = id;
+                loginId = currentLogin;
                 return view;
             }
             catch { live = null; await connected.DisposeAsync(); throw; }
@@ -387,9 +392,18 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         if (result["result"]?["applied"]?.GetValue<bool>() != true) throw new IOException("桌面未应用会话权限。");
     }
     public Task SendAsync(string text, CancellationToken ct) => SendMessageAsync(text, false, ct);
+    private async Task RefreshLiteLoginAsync(CancellationToken ct)
+    {
+        // An already-open CLI caches its account. Reopen the same idle thread
+        // before submission, never interrupt an active turn or replay a request.
+        if (lite is null || sessionId is null || live?.ReadyForReset != true || CodexLiteLogin.Prepare(home) == loginId) return;
+        var resumed = await AttachAsync(sessionId, ct);
+        Changed?.Invoke(resumed);
+    }
     private async Task SendMessageAsync(string text, bool questionReply, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(text) || text.Length > 100000) throw new ArgumentException("消息不能为空或超过 100000 字符。");
+        await RefreshLiteLoginAsync(ct);
         if (live is { } liveSession) { await liveSession.SendAsync(text, ct, questionReply); return; }
         if (!questionReply && savedQueue is { } queue)
         {
@@ -414,6 +428,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     }
     public async Task RespondAsync(string requestId, string decision, JsonNode? response, CancellationToken ct)
     {
+        if (requestId.StartsWith("codex-recovery:", StringComparison.Ordinal)) await RefreshLiteLoginAsync(ct);
         if (live is { } liveSession) { await liveSession.RespondAsync(requestId, decision, response, ct); return; }
         if (savedQueue is { } queued && requestId.StartsWith("codex-recovery:", StringComparison.Ordinal))
         {

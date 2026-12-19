@@ -18,6 +18,7 @@ internal static class CodexLiteChecks
         string Request() => Guid.NewGuid().ToString("N");
         try
         {
+            if (OperatingSystem.IsWindows()) LoginLinks(root, check);
             SessionInfo one;
             await using (var adapter = CodexDesktopAdapter.Lite(home))
             {
@@ -68,6 +69,51 @@ internal static class CodexLiteChecks
                 (await restarted.ListAsync(ct)).Any(s => s.Id == next.Id),
                 "older unmarked creation requests cannot revive retired Lite threads");
         }
-        finally { Directory.Delete(root, true); }
+        finally
+        {
+            // The CLI can create read-only Git pack files in this disposable profile.
+            if (OperatingSystem.IsWindows())
+            {
+                var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+                foreach (var file in new DirectoryInfo(root).EnumerateFiles("*", options))
+                    if (file.IsReadOnly) file.IsReadOnly = false;
+            }
+            Directory.Delete(root, true);
+        }
+    }
+
+    private static void LoginLinks(string root, Action<bool, string> check)
+    {
+        string owner = Directory.CreateDirectory(Path.Combine(root, "desktop")).FullName;
+        string follower = Directory.CreateDirectory(Path.Combine(root, "lite-login")).FullName;
+        string file = Path.Combine(owner, "auth.json"), link = Path.Combine(follower, "auth.json");
+        static bool Rejected(Action action)
+        {
+            try { action(); return false; }
+            catch (IOException) { return true; }
+        }
+        File.WriteAllText(file, "sample");
+        File.WriteAllText(link, "independent");
+        check(CodexLiteLogin.Prepare(follower) is null && Rejected(() => CodexLiteLogin.Bind(owner, follower)) &&
+            File.ReadAllText(link) == "independent", "unrelated profiles and independent Lite logins are left untouched");
+        File.Move(link, link + ".orig");
+        var initial = CodexLiteLogin.Bind(owner, follower);
+        File.WriteAllText(file, "change");
+        check(File.ReadAllText(link) == "change" && CodexLiteLogin.Bind(owner, follower) == initial,
+            "shared login follows the same NTFS file without making a credential copy");
+        var previous = File.GetLastWriteTimeUtc(file);
+        File.WriteAllText(file + ".next", "rotate");
+        File.SetLastWriteTimeUtc(file + ".next", previous);
+        File.Move(file + ".next", file, true);
+        var rotated = CodexLiteLogin.Bind(owner, follower);
+        check(initial != rotated && File.ReadAllText(link) == "rotate" && File.ReadAllText(link + ".orig") == "independent",
+            "atomic desktop login replacement rebinds Lite even with identical length and timestamps");
+        File.Move(file, file + ".out");
+        check(Rejected(() => CodexLiteLogin.Bind(owner, follower)), "desktop logout blocks stale shared-login submissions");
+        File.Move(file + ".out", file);
+        File.WriteAllText(link + ".local", "other");
+        File.Move(link + ".local", link, true);
+        check(Rejected(() => CodexLiteLogin.Bind(owner, follower)) && File.ReadAllText(link) == "other" &&
+            File.ReadAllText(file) == "rotate", "a conflicting local replacement cannot overwrite either login");
     }
 }

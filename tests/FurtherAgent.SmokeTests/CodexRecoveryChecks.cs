@@ -5,6 +5,19 @@ internal static class CodexRecoveryChecks
 {
     public static void Run(Action<bool, string> check)
     {
+        const string reused = "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.";
+        string login = CodexRecovery.ErrorText(Json.Node(new { message = reused, codex_error_info = "unauthorized" }));
+        check(login.Contains("已被使用") && login.Contains("重新登录") &&
+            CodexRecovery.ErrorText(Json.Node(new { error = new { code = "refresh_token_reused" } })) == login,
+            "Lite distinguishes refresh token reuse from generic 401 in both native error formats");
+        check(CodexRecovery.ErrorText(Json.Node(new { code = "context_length_exceeded" })).Contains("上下文") &&
+            CodexRecovery.ErrorText(Json.Node(new { code = "unsupported_model" })).Contains("模型") &&
+            CodexRecovery.ErrorText(Json.Node(new { httpStatusCode = 503 })).Contains("503"),
+            "context, model and HTTP failures retain distinct explanations");
+        check(CodexRecovery.ErrorText(Json.Node("provider offline, url: https://private.example/path")) == "provider offline" &&
+            !CodexRecovery.ErrorText(Json.Node("failure\nX-Api-Key: private")).Contains("private") &&
+            CodexRecovery.ErrorText(Json.Node("unexpected failure\nmore private detail")) == "unexpected failure",
+            "unrecognized error keeps a useful first line but drops headers and request URLs");
         check(CodexRecovery.ErrorText(Json.Node(new { codexErrorInfo = new { httpConnectionFailed = new { httpStatusCode = 401 } } })).Contains("登录") &&
             CodexRecovery.ErrorText(Json.Node(new { codex_error_info = new { http_connection_failed = new { http_status_code = 403 } } })).Contains("权限"),
             "structured CLI status codes get actionable login or permission guidance");

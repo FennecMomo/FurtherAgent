@@ -20,6 +20,12 @@ internal static class MobileChecks
         var notice = SessionNotice.For(problem, lite);
         check(notice?.Summary.Contains("登录") == true && notice.Detail.Contains("授权码") && !notice.Detail.Contains("private"),
             "legacy Lite authentication failure explains how to recover without echoing credentials");
+        var renewal = SessionNotice.Failure("Your access token could not be refreshed because your refresh token was already used.", lite);
+        check(renewal.Summary.Contains("已被使用") && renewal.Detail.Contains("重新登录") && renewal.Detail.Contains("配对仍然有效"),
+            "the failed renewal reason appears in the notification preview and the action in the expanded notice");
+        check(SessionNotice.Failure("", lite).Summary.Contains("没有返回原因") &&
+            SessionNotice.Failure("backend unavailable, url: https://private.example", lite).Summary == "backend unavailable",
+            "failure preview distinguishes missing reasons from redacted provider messages");
         check(SessionNotice.For(problem with { Status = "idle" }, lite) is null &&
             SessionNotice.For(problem with { Status = "active", StatusDetail = "正在重试，第 2 次" }, lite)?.Summary.Contains("重试") == true,
             "mobile status notice distinguishes a retry from a recovered task");

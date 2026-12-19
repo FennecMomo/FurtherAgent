@@ -23,6 +23,11 @@ internal static class ConnectionRuntime
             if (Connections.Entries.TryGetValue(id, out var current) && ReferenceEquals(current, added))
                 CompletionNotifications.Show(id, added.DeviceName, completion);
         };
+        added.Failed += failure =>
+        {
+            if (Connections.Entries.TryGetValue(id, out var current) && ReferenceEquals(current, added))
+                CompletionNotifications.ShowFailure(id, added.DeviceName, failure, SessionNotice.Failure(failure.Detail, added.Agent));
+        };
         try
         {
             await added.ConnectAsync(RelayEndpoint.Address, code, profileServer);

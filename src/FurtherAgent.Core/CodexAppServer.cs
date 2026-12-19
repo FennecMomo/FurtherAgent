@@ -72,6 +72,7 @@ internal sealed class CodexAppServer : ICodexMetadata
     }
     internal static Process StartProcess(string home)
     {
+        CodexLiteLogin.Prepare(home);
         var start = new ProcessStartInfo(FindExecutable())
         {
             UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,
@@ -107,7 +108,7 @@ internal sealed class CodexAppServer : ICodexMetadata
             var reply = JsonNode.Parse(line);
             if (reply?["method"] is not null || reply?["id"]?.ToString() != id.ToString()) continue;
             if (reply["error"] is { } error)
-                throw new CodexAppServerRequestException(method, CodexDesktopAdapter.Text(error["message"]),
+                throw new CodexAppServerRequestException(method, CodexRecovery.ErrorText(error),
                     error["code"] is JsonValue code && code.TryGetValue<int>(out int value) ? value : null);
             return reply["result"] ?? throw new IOException("Codex 返回了空结果。");
         }

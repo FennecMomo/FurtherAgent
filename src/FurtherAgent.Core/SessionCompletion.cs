@@ -1,6 +1,8 @@
 namespace FurtherAgent.Core;
 
 public record SessionCompletion(string EventId, string SessionId, string Title, string? TurnId);
+// Separate wire method so older controllers never announce a failed turn as a success.
+public record SessionFailure(string EventId, string SessionId, string TurnId, string Detail);
 
 // Observe state changes, not old completed history. One tracker belongs to one session adapter.
 public sealed class SessionCompletionTracker

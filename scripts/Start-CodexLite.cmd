@@ -13,9 +13,14 @@ if exist "%LOCALAPPDATA%\Microsoft\dotnet\shared\Microsoft.NETCore.App\10.*" (
     set "DOTNET_ROOT_X64=%LOCALAPPDATA%\Microsoft\dotnet"
 )
 if /i "%~1"=="--probe" goto probe
+if exist "%LOCALAPPDATA%\FurtherAgent\Lite\use-desktop-login" goto start
 setlocal
 set "CODEX_HOME=%LOCALAPPDATA%\FurtherAgent\Lite\codex"
 if not exist "%CODEX_HOME%" mkdir "%CODEX_HOME%"
+if exist "%CODEX_HOME%\.desktop-login-id" (
+    echo The shared login is still linked. Finish disconnecting it before signing in independently.
+    goto error
+)
 "%FURTHERAGENT_CODEX_EXECUTABLE%" login status
 if errorlevel 1 (
     echo Sign in to Codex for Lite. Your desktop login will not be modified.
@@ -23,6 +28,7 @@ if errorlevel 1 (
     if errorlevel 1 goto error
 )
 endlocal
+:start
 "%~dp0FurtherAgent.Host.exe"
 if errorlevel 1 goto error
 exit /b 0

@@ -23,9 +23,9 @@
   <PropertyGroup Condition="'$(FurtherLite)' == 'true'">
     <ApplicationTitle>FurtherAgent Lite</ApplicationTitle>
     <ApplicationId>top.fennecmomo.furtheragent.lite</ApplicationId>
-    <ApplicationDisplayVersion>0.1.2</ApplicationDisplayVersion>
-    <Version>0.1.2</Version>
-    <ApplicationVersion>102</ApplicationVersion>
+    <ApplicationDisplayVersion>0.1.3</ApplicationDisplayVersion>
+    <Version>0.1.3</Version>
+    <ApplicationVersion>103</ApplicationVersion>
     <DefineConstants>$(DefineConstants);FURTHER_LITE</DefineConstants>
   </PropertyGroup>
   <ItemGroup>

@@ -55,6 +55,9 @@ public sealed partial class MainPage
             await SelectAsync(pending.SessionId);
             CompletionNotifications.Clear(pending);
             nextCompletionAttempt = DateTime.MinValue;
+            if (pending.Failed && !closed && !suspended && session == target && target.View is { } view &&
+                view.Id == pending.SessionId && SessionNotice.IsFailure(view.Status) && SessionNotice.For(view, target.Agent) is { } notice)
+                await DisplayAlertAsync("执行异常", notice.Detail, "知道了");
         }
         catch
         {

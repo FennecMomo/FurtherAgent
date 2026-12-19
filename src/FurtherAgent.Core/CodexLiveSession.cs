@@ -31,6 +31,7 @@ internal sealed class CodexLiveSession : IAsyncDisposable
     public event Action<SessionView>? Changed;
     public event Action<string>? Faulted;
     public event Action<SessionCompletion>? Completed;
+    public event Action<SessionFailure>? Failed;
 
     public CodexLiveSession(string id, string? liteHome = null)
     {
@@ -97,8 +98,8 @@ internal sealed class CodexLiveSession : IAsyncDisposable
         {
             lock (gate)
             {
-                if (!ct.IsCancellationRequested)
-                    Changed?.Invoke(View() with { StatusDetail = "较早历史暂时无法读取，请重新连接后再试。" });
+                if (!ct.IsCancellationRequested && View() is { StatusDetail: null } current)
+                    Changed?.Invoke(current with { StatusDetail = "较早历史暂时无法读取，请重新连接后再试。" });
             }
         }
     }
@@ -125,6 +126,8 @@ internal sealed class CodexLiveSession : IAsyncDisposable
         string detail = status == "active" && retryingTurn is not null && retryingTurn == ActiveTurnId
             ? "正在重试模型请求，请勿重复发送。"
             : status == "error" ? CodexRecovery.TurnDetail(latest) : "";
+        if (status == "error" && detail.Length == 0)
+            detail = CodexRecovery.ErrorText(thread["status"]?["error"] ?? thread["status"]?["message"]);
         return projected with
         {
             Id = id, Title = title.Length == 0 ? "Codex 会话" : title, Status = status,
@@ -204,7 +207,7 @@ internal sealed class CodexLiveSession : IAsyncDisposable
                 if (!bootstrap) waitingForTurn = false;
                 var turn = (JsonObject)nativeTurn.DeepClone();
                 if (turnId == retryingTurn) retryingTurn = null;
-                if (Text(turn["status"]) == "failed" && turn["error"] is null && previous?["error"] is { } priorError)
+                if (Text(turn["status"]) == "failed" && CodexRecovery.ErrorText(turn["error"]).Length == 0 && previous?["error"] is { } priorError)
                     turn["error"] = priorError.DeepClone();
                 if (previous?["items"] is JsonArray existing) MergeTurnItems(turn, existing);
                 turn["items"] ??= new JsonArray();
@@ -215,10 +218,16 @@ internal sealed class CodexLiveSession : IAsyncDisposable
                 {
                     foreach (string key in requests.Where(p => Text(p.Value.Prompt.Payload?["turnId"]) == turnId).Select(p => p.Key).ToArray())
                         requests.Remove(key);
-                    if (!bootstrap && Text(turn["status"]) == "completed" && completed.Add(turnId))
+                    if (bootstrap || Text(previous?["status"]) is "completed" or "failed" or "interrupted" ||
+                        !completed.Add(turnId)) return true;
+                    if (Text(turn["status"]) == "completed")
                     {
                         string title = Text(thread!["name"] ?? thread["preview"]);
                         Completed?.Invoke(new SessionCompletion(Guid.NewGuid().ToString("N"), id, title, turnId));
+                    }
+                    else if (Text(turn["status"]) == "failed")
+                    {
+                        Failed?.Invoke(new SessionFailure(Guid.NewGuid().ToString("N"), id, turnId, CodexRecovery.TurnDetail(turn)));
                     }
                 }
                 return true;
@@ -237,7 +246,9 @@ internal sealed class CodexLiveSession : IAsyncDisposable
                 if (FindTurn(Text(args["turnId"])) is not JsonObject failed || Text(failed["status"]) != "inProgress") return false;
                 retryingTurn = args["willRetry"] is JsonValue flag && flag.TryGetValue<bool>(out var retry) && retry
                     ? Text(args["turnId"]) : null;
-                failed["error"] = args["error"]?.DeepClone();
+                // Retrying errors are provisional. Do not attribute them to a later
+                // terminal failure without a reason, especially after output resumed.
+                if (retryingTurn is null) failed["error"] = args["error"]?.DeepClone();
                 return true;
             default:
                 return false;

@@ -12,6 +12,7 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
     private readonly SemaphoreSlim catalogGate = new(1, 1);
     private bool disposed;
     private event Action<SessionCompletion>? Completed;
+    private event Action<SessionFailure>? Failed;
     internal string? CodexGeneratedImagesRoot => (catalog.Value as CodexDesktopAdapter)?.GeneratedImagesRoot;
     public async Task<IAgentAdapter> ConnectAsync(CancellationToken ct)
     {
@@ -34,6 +35,7 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
             if (sessions.Count >= 128) throw new IOException("接入端已保留 128 个会话，请在任务结束后重启接入端释放资源。");
             entry = new Entry(factory, id);
             entry.Completed += completion => Completed?.Invoke(completion);
+            entry.Failed += failure => Failed?.Invoke(failure);
             sessions.Add(id, entry); return entry;
         }
     }
@@ -95,6 +97,7 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
         public event Action<SessionView>? Changed;
         public event Action<string>? Faulted;
         public event Action<SessionCompletion>? Completed;
+        public event Action<SessionFailure>? Failed;
         public SessionCompletionTracker CompletionTracker { get; } = new();
         private readonly object stateGate = new();
         private readonly HashSet<string> answered = [];
@@ -136,6 +139,11 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
             adapter.SetObserved(observers > 0);
             adapter.Changed += view => { if (ReferenceEquals(Adapter, adapter) && view.Id == id) Publish(view); };
             adapter.Faulted += reason => { if (ReferenceEquals(Adapter, adapter)) { failed = true; Faulted?.Invoke(reason); } };
+            adapter.Failed += failure =>
+            {
+                if (!Retired && ReferenceEquals(Adapter, adapter) && failure.SessionId == id)
+                    Failed?.Invoke(failure);
+            };
             if (adapter is CodexDesktopAdapter)
                 adapter.Completed += completion =>
                 {
@@ -175,9 +183,11 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
     private sealed class Controller : IAgentAdapter
     {
         private readonly SharedAgentHub hub;
-        public Controller(SharedAgentHub hub) { this.hub = hub; hub.Completed += OnCompleted; }
+        public Controller(SharedAgentHub hub) { this.hub = hub; hub.Completed += OnCompleted; hub.Failed += OnFailed; }
         public event Action<SessionCompletion>? Completed;
+        public event Action<SessionFailure>? Failed;
         private void OnCompleted(SessionCompletion completion) => Completed?.Invoke(completion);
+        private void OnFailed(SessionFailure failure) => Failed?.Invoke(failure);
         private Entry? selected;
         public AgentInfo Info => selected?.Adapter.Info ?? hub.catalog.Value.Info;
         public event Action<SessionView>? Changed;
@@ -242,6 +252,6 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
         {
             if (selected is not null) { selected.Changed -= OnChanged; selected.Faulted -= OnFaulted; selected.Observe(false); selected = null; }
         }
-        public ValueTask DisposeAsync() { hub.Completed -= OnCompleted; Unsubscribe(); selected = null; return ValueTask.CompletedTask; }
+        public ValueTask DisposeAsync() { hub.Completed -= OnCompleted; hub.Failed -= OnFailed; Unsubscribe(); selected = null; return ValueTask.CompletedTask; }
     }
 }

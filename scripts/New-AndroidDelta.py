@@ -105,10 +105,12 @@ def main():
     parser.add_argument('--from-code', required=True, type=int)
     parser.add_argument('--version-code', required=True, type=int)
     parser.add_argument('--notes', default='')
+    parser.add_argument('--lite', action='store_true', help='Use the dedicated Lite APK name')
     args = parser.parse_args()
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
-    name = f'FurtherAgent-Android-{args.version}.apk'
+    edition = 'Lite' if args.lite else 'Android'
+    name = f'FurtherAgent-{edition}-{args.version}.apk'
     patch = output / f'FurtherAgent-{args.from_code}-to-{args.version_code}.fad'
     old, new = generate(args.base, args.target, patch)
     if Path(args.target).resolve() != (output / name).resolve():
