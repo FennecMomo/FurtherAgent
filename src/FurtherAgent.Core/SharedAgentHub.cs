@@ -115,6 +115,12 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
         {
             if (Retired) throw new IOException("此对话已被替换，请重新选择工作区。");
         }
+        public void CheckReady(bool afterAttach = false)
+        {
+            CheckCurrent();
+            if (afterAttach && Adapter is not CodexDesktopAdapter) failed = false;
+            if (failed) throw new IOException("当前会话的接入已中断，请重新打开该会话。设备仍可用。");
+        }
         public async Task RetireAsync()
         {
             lock (stateGate)
@@ -137,8 +143,31 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
         {
             var adapter = Adapter = factory(); failed = false;
             adapter.SetObserved(observers > 0);
-            adapter.Changed += view => { if (ReferenceEquals(Adapter, adapter) && view.Id == id) Publish(view); };
-            adapter.Faulted += reason => { if (ReferenceEquals(Adapter, adapter)) { failed = true; Faulted?.Invoke(reason); } };
+            adapter.Changed += view =>
+            {
+                lock (stateGate)
+                {
+                    if (!ReferenceEquals(Adapter, adapter) || view.Id != id || Retired) return;
+                    // A late history callback cannot revive a closed Codex reader.
+                    // Other adapters (notably DSH) can restore their own subscription.
+                    if (failed && adapter is CodexDesktopAdapter) return;
+                    failed = false;
+                    Publish(view);
+                }
+            };
+            adapter.Faulted += reason =>
+            {
+                lock (stateGate)
+                {
+                    if (!ReferenceEquals(Adapter, adapter) || Retired || failed) return;
+                    failed = true;
+                    if (View is { } current)
+                        Publish(current with { Status = "readOnly", TurnId = null, Prompts = [],
+                            CanSend = false, CanStop = false, CanConfigure = false,
+                            StatusDetail = "会话接入已中断，已保留记录。请重新打开此会话，未重发任何操作。" });
+                    Faulted?.Invoke(reason);
+                }
+            };
             adapter.Failed += failure =>
             {
                 if (!Retired && ReferenceEquals(Adapter, adapter) && failure.SessionId == id)
@@ -192,7 +221,10 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
         public AgentInfo Info => selected?.Adapter.Info ?? hub.catalog.Value.Info;
         public event Action<SessionView>? Changed;
         public event Action<string>? Faulted;
-        private void OnChanged(SessionView view) => Changed?.Invoke(view);
+        private void OnChanged(SessionView view)
+        {
+            if (ReferenceEquals(selected?.View, view)) Changed?.Invoke(view);
+        }
         private void OnFaulted(string reason) => Faulted?.Invoke(reason);
         public Task<IReadOnlyList<SessionInfo>> ListAsync(CancellationToken ct) => hub.Catalog(a => a.ListAsync(ct), ct);
         public Task<SessionInfo> CreateAsync(string id, string title, CancellationToken ct) => hub.Catalog(a => a.CreateAsync(id, title, ct), ct);
@@ -213,6 +245,8 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
                 if (!next.Initialized) { await Probe(next.Adapter, ct); next.Initialized = true; }
                 long revision = next.ViewRevision;
                 var attached = await next.Adapter.AttachAsync(id, ct);
+                next.CheckReady(afterAttach: true);
+                if (attached.Id != id) throw new IOException("接入端返回了不同的会话，请重新选择。");
                 if (!ReferenceEquals(selected, next))
                 {
                     Unsubscribe(); selected = next;
@@ -227,7 +261,7 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
         {
             var entry = selected ?? throw new IOException("请先选择会话。");
             await entry.Operations.WaitAsync(ct);
-            try { entry.CheckCurrent(); return await action(entry); } finally { entry.Operations.Release(); }
+            try { entry.CheckReady(); return await action(entry); } finally { entry.Operations.Release(); }
         }
         private Task Run(Func<Entry, Task> action, CancellationToken ct) => Run(async e => { await action(e); return true; }, ct);
         public Task<AgentSettings> SettingsAsync(CancellationToken ct) => Run(e => e.Adapter.SettingsAsync(ct), ct);

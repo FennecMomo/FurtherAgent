@@ -72,7 +72,7 @@ internal static class MiniRecoveryChecks
         var state = new RecoveryState();
         int physicalControls = 0;
         var miniType = typeof(MainWindow).Assembly.GetType("FurtherAgent.Client.MiniWindow")!;
-        T Field<T>(Window mini, string name) => (T)miniType.GetField(name, Private)!.GetValue(mini)!;
+        T Field<T>(Window window, string name) => (T)window.GetType().GetField(name, Private)!.GetValue(window)!;
         Task StartMini(Window mini) => (Task)miniType.GetMethod("StartAsync")!.Invoke(mini, null)!;
         bool Ready(Window mini) => Field<Button>(mini, "send").IsEnabled;
         Window CreateMini(string id, int slot, RemoteDevice? sharedOwner = null)
@@ -181,6 +181,11 @@ internal static class MiniRecoveryChecks
                 object device = open.GetType().GetProperty("Result")!.GetValue(open)!;
                 typeof(MainWindow).GetMethod("ActivateDevice", Private)!.Invoke(main, [device]);
                 typeof(MainWindow).GetField("selectedId", Private)!.SetValue(main, "main-session");
+                int listsBefore = state.Lists;
+                var composer = (TextBox)main.FindName("Composer");
+                composer.Text = "fixture draft";
+                var file = new RemoteFile("fixture-id", "fixture.txt", 42);
+                Field<List<RemoteFile>>(main, "attachedFiles").Add(file);
                 state.FailNextAttach = 1;
                 int beforeMainRestore = state.AttachAttempts;
                 await ((Task)typeof(MainWindow).GetMethod("RestoreDeviceAsync", Private)!.Invoke(main, [device])!)
@@ -189,18 +194,20 @@ internal static class MiniRecoveryChecks
                 Check(state.AttachAttempts >= beforeMainRestore + 2 && mainView?.Id == "main-session" &&
                     device.GetType().GetField("Recovery")!.GetValue(device) is null && state.Sends == 0,
                     "the main window retries session restoration and clears recovery state without sending a message");
+                Check(state.Lists == listsBefore && composer.Text == "fixture draft" &&
+                    Field<List<RemoteFile>>(main, "attachedFiles").Single() == file,
+                    "a known session restores directly with the draft and pending attachment intact");
 
                 state.FailAllAttaches = true;
                 int beforeFailure = state.AttachAttempts;
-                var composer = (TextBox)main.FindName("Composer");
-                composer.Text = "fixture draft";
                 await ((Task)typeof(MainWindow).GetMethod("RestoreDeviceAsync", Private)!.Invoke(main, [device])!)
                     .WaitAsync(TimeSpan.FromSeconds(15));
                 await Until(() => (main.FindName("ActivityStatus") as TextBlock)?.Text.Contains("可刷新重试", StringComparison.Ordinal) == true);
                 var failedStatus = Json.Node(main.Control("status"));
                 Check(state.AttachAttempts == beforeFailure + 3 && failedStatus["sessionLoading"]?.GetValue<bool>() == false &&
                     failedStatus["sessionError"]?.ToString() == "fixture attach failure" && failedStatus["sessionPhase"]?.ToString() == "读取会话历史" &&
-                    ReferenceEquals(mainView, typeof(MainWindow).GetField("current", Private)!.GetValue(main)) && composer.Text == "fixture draft",
+                    ReferenceEquals(mainView, typeof(MainWindow).GetField("current", Private)!.GetValue(main)) && composer.Text == "fixture draft" &&
+                    Field<List<RemoteFile>>(main, "attachedFiles").Single() == file && state.Lists == listsBefore,
                     "persistent session errors stop automatic retries, report their phase and preserve the cached view and draft");
 
                 state.FailAllAttaches = false;
@@ -211,6 +218,11 @@ internal static class MiniRecoveryChecks
                     !((Button)main.FindName("SendButton")).IsEnabled && state.Sends == 0,
                     "manual refresh reloads the selected failed session and reports read-only history without sending a message");
                 state.ReturnReadOnly = false;
+                typeof(MainWindow).GetMethod("Refresh_Click", Private)!.Invoke(main, [main, new RoutedEventArgs()]);
+                await Until(() => Field<SessionView>(main, "current").CanSend);
+                Check(state.AttachAttempts == beforeFailure + 5 && composer.Text == "fixture draft" &&
+                    Field<List<RemoteFile>>(main, "attachedFiles").Single() == file && state.Sends == 0,
+                    "refresh reopens a failed subscription on a healthy device without clearing input or replaying actions");
 
                 string delayedSecret = new('B', 64);
                 string delayedIdentity = Path.Combine(fixture, "delayed.identity");
@@ -316,6 +328,7 @@ internal static class MiniRecoveryChecks
 
     private sealed class RecoveryState
     {
+        public int Lists;
         public int AttachAttempts;
         public int FailNextAttach = 1;
         public volatile bool FailAllAttaches;
@@ -330,8 +343,11 @@ internal static class MiniRecoveryChecks
         public AgentInfo Info => new("codex", "mini recovery fixture", true, "isolated fixture");
         public event Action<SessionView>? Changed { add { } remove { } }
         public event Action<string>? Faulted { add { } remove { } }
-        public Task<IReadOnlyList<SessionInfo>> ListAsync(CancellationToken ct) =>
-            Task.FromResult<IReadOnlyList<SessionInfo>>([new("same-session", "恢复验证", "")]);
+        public Task<IReadOnlyList<SessionInfo>> ListAsync(CancellationToken ct)
+        {
+            Interlocked.Increment(ref state.Lists);
+            return Task.FromResult<IReadOnlyList<SessionInfo>>([new("same-session", "恢复验证", ""), new("main-session", "主窗口验证", "")]);
+        }
 
         public async Task<SessionView> AttachAsync(string id, CancellationToken ct)
         {

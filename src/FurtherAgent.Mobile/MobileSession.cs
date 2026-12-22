@@ -170,10 +170,11 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
                 return;
             }
             if (method != "session" || node is null) return;
+            var source = owner.Peer;
             var incoming = Json.Read<SessionView>(node);
             dispatch(() =>
             {
-                if (remote != owner) return;
+                if (remote != owner || owner.Peer != source) return;
                 if (incoming.Id == selecting) selectingUpdate = incoming;
                 else if (selecting is not null && incoming.Id == selected) previousUpdate = incoming;
                 else if (selecting is null && incoming.Id == selected) { Accept(incoming); Notify(); }
@@ -184,7 +185,11 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
             if (remote != owner) return;
             Status = message; Notify();
         });
-        owner.Reconnected += () => dispatch(() => _ = RestoreAsync(owner));
+        owner.Reconnected += () =>
+        {
+            var source = owner.Peer;
+            dispatch(() => _ = RestoreAsync(owner, source));
+        };
         try
         {
             await owner.ConnectAsync(client, code.Trim());
@@ -200,27 +205,29 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
         catch { await CloseConnectionAsync(); Status = "连接失败，请检查地址与授权码"; throw; }
     });
 
-    private async Task RestoreAsync(RemoteDevice owner)
+    private async Task RestoreAsync(RemoteDevice owner, RpcPeer source)
     {
         // Reconnection is read-only. Wait for the uncertain operation to settle first.
         await operation.WaitAsync();
         try
         {
-            if (remote != owner || !Connected) return;
+            if (remote != owner || !Connected || owner.Peer != source) return;
             Busy = true; Status = "正在恢复会话…"; Notify();
             var id = selected;
-            await NegotiateAsync(owner.Peer);
-            var agent = Json.Read<AgentInfo[]>(await owner.Peer.CallAsync("agents", null)).FirstOrDefault(a => a.Available);
+            await NegotiateAsync(source);
+            var agent = Json.Read<AgentInfo[]>(await source.CallAsync("agents", null)).FirstOrDefault(a => a.Available);
             ValidateAgent(agent);
-            var sessions = Sorted(await owner.Peer.CallAsync("sessions", null));
-            if (remote != owner) return;
-            Agent = agent; Sessions = sessions;
+            if (remote != owner || owner.Peer != source) return;
+            bool refresh = id is null || Agent?.Id != agent?.Id || !Sessions.Any(s => s.Id == id);
+            Agent = agent;
+            if (refresh) Sessions = Sorted(await source.CallAsync("sessions", null));
+            if (remote != owner || owner.Peer != source) return;
             if (id is not null) await AttachCoreAsync(id, reset: false);
             Status = "已恢复连接 · " + owner.ConnectionKind + " · 未重发任何操作";
-            await RefreshWorkspaceListAsync();
-            await RefreshFilesCoreAsync();
+            if (refresh) await RefreshWorkspaceListAsync();
+            if (View?.OutputFiles is null) await RefreshFilesCoreAsync();
         }
-        catch (Exception ex) { if (remote == owner) Status = "恢复读取失败：" + ex.Message; }
+        catch (Exception ex) { if (remote == owner && owner.Peer == source) Status = "恢复读取失败：" + ex.Message; }
         finally { Busy = false; operation.Release(); Notify(); }
     }
 
@@ -261,6 +268,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     private async Task AttachCoreAsync(string id, bool reset = true, bool previewCache = false)
     {
         long revision = ++generation;
+        var source = Peer;
         var oldView = View;
         string oldStatus = Status;
         selecting = id;
@@ -269,8 +277,8 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
             var saved = !previewCache || selected == id || cache is null ? null : await cache.ReadLatestAsync(cacheScope, id);
             if (saved is not null && saved.Id == id)
             { View = saved; Status = "显示本地缓存 · 正在同步最新状态…"; Notify(); }
-            var view = Json.Read<SessionView>(await SessionHistory.ReadAsync(Peer, "attach", new { id }));
-            if (revision != generation) throw new IOException("连接已变更，请重新选择会话。");
+            var view = Json.Read<SessionView>(await SessionHistory.ReadAsync(source, "attach", new { id }));
+            if (revision != generation || source != remote?.Peer) throw new IOException("连接已变更，请重新选择会话。");
             if (view.Id != id) throw new IOException("收到的会话与所选会话不符，请重新连接。");
             if (selected != id) Settings = null;
             selected = id;

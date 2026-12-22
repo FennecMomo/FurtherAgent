@@ -5,6 +5,8 @@ using System.Threading.Channels;
 
 namespace FurtherAgent.Core;
 
+internal sealed class FrameTooLargeException() : IOException("消息超过 32 MiB。");
+
 public static class Frames
 {
     public const int MaxBytes = 32 * 1024 * 1024;
@@ -23,7 +25,7 @@ public static class Frames
     public static async Task WriteAsync(Stream stream, JsonNode message, CancellationToken ct)
     {
         var bytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(message, Json.Options);
-        if (bytes.Length > MaxBytes) throw new IOException("消息超过 32 MiB。");
+        if (bytes.Length > MaxBytes) throw new FrameTooLargeException();
         var header = new byte[4];
         BinaryPrimitives.WriteInt32LittleEndian(header, bytes.Length);
         await stream.WriteAsync(header, ct);
@@ -100,6 +102,7 @@ public sealed class RpcPeer(IJsonTransport transport) : IAsyncDisposable
     public event Action<string, JsonNode?>? Notification;
     public event Action<string>? Closed;
     public Task? Completion { get; private set; }
+    internal Exception? Failure { get; private set; }
     private long lastReceivedTicks, receivedMessages;
     public DateTimeOffset? LastReceivedAt => Interlocked.Read(ref lastReceivedTicks) is var ticks && ticks > 0 ? new DateTimeOffset(ticks, TimeSpan.Zero) : null;
     public long ReceivedMessages => Interlocked.Read(ref receivedMessages);
@@ -158,11 +161,10 @@ public sealed class RpcPeer(IJsonTransport transport) : IAsyncDisposable
         try
         {
             ct.ThrowIfCancellationRequested();
-            // A child may cancel its place in the write queue or its response
-            // wait. Once its envelope starts, finish the physical frame using
-            // the parent's lifetime: partial LAN frames and canceled WebSocket
-            // sends would otherwise break every window on this connection.
-            await transport.WriteAsync(message, finishPhysicalWrite ? lifetime.Token : ct);
+            // A timeout or a change of selection may cancel the queue or response
+            // wait, never half of an already submitted physical frame.
+            bool physical = transport is WebSocketTransport or LanTransport or PublicPeerTransport;
+            await transport.WriteAsync(message, finishPhysicalWrite || physical ? lifetime.Token : ct);
         }
         finally { writes.Release(); }
     }
@@ -192,14 +194,21 @@ public sealed class RpcPeer(IJsonTransport transport) : IAsyncDisposable
                         else source.TrySetResult(m["result"]?.DeepClone());
                     }
                 }
-                else if (method is not null && id is null) Notification?.Invoke(method, m["args"]);
+                else if (method is not null && id is null)
+                {
+                    // The frame has already been read in full. A faulty subscriber
+                    // must not take down the transport and all sibling channels.
+                    try { Notification?.Invoke(method, m["args"]); }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    { ConnectionDiagnostics.Record("rpc", "notification-failed", error: ex); }
+                }
                 // Transport liveness is independent of serialized agent/file operations.
                 else if (method == "transport-ping" && id is not null)
                     await WriteAsync(new JsonObject { ["id"] = id, ["result"] = true }, lifetime.Token);
                 else if (method is not null && !requests.Writer.TryWrite(m)) throw new IOException("请求队列已满，请稍后重试。");
             }
         }
-        catch (Exception ex) { reason = ex.Message; cause = ex; }
+        catch (Exception ex) { reason = ex.Message; cause = ex; Failure ??= ex; }
         finally
         {
             lifetime.Cancel();
@@ -215,8 +224,9 @@ public sealed class RpcPeer(IJsonTransport transport) : IAsyncDisposable
             await foreach (var message in requests.Reader.ReadAllAsync(lifetime.Token))
                 await HandleAsync(message["id"]!.GetValue<string>(), message["method"]!.GetValue<string>(), message["args"]);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            if (!lifetime.IsCancellationRequested) Failure = ex;
             lifetime.Cancel();
             await transport.DisposeAsync();
         }
@@ -232,7 +242,14 @@ public sealed class RpcPeer(IJsonTransport transport) : IAsyncDisposable
         }
         catch (SubmissionUncertainException ex) { response = Json.Node(new { id, error = ex.Message, errorCode = SubmissionUncertainCode }); }
         catch (Exception ex) { response = Json.Node(new { id, error = ex.Message }); }
-        await WriteAsync(response, lifetime.Token);
+        try { await WriteAsync(response, lifetime.Token); }
+        catch (Exception ex) when (ex is FrameTooLargeException or System.Text.Json.JsonException or NotSupportedException)
+        {
+            // These failures happen before the first byte of the response is sent.
+            ConnectionDiagnostics.Record("rpc", "response-rejected", error: ex);
+            await WriteAsync(Json.Node(new { id, error = "当前请求的响应过大或格式异常，请重新打开会话。",
+                errorCode = method is "send" or "send-files" or "interrupt-send" ? SubmissionUncertainCode : null }), lifetime.Token);
+        }
         ResponseSent?.Invoke(method);
     }
     public async ValueTask DisposeAsync()

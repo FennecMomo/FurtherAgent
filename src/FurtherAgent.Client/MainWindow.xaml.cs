@@ -417,7 +417,14 @@ public partial class MainWindow : Window
                 if (device.Recovery is null) await RestoreDeviceAsync(device);
                 return;
             }
+            // A failed subscription can leave a valid read-only page on a
+            // healthy device. Refresh must be able to reopen that same selection.
+            var retry = current is { Status: "readOnly", CanSend: false } ? activeDevice : null;
+            int version = selectionVersion;
             await RefreshAsync();
+            if (retry is not null && retry == activeDevice && version == selectionVersion && retry.Recovery is null &&
+                current is { Status: "readOnly", CanSend: false } && current.Id == selectedId && remote?.IsConnected == true)
+                await RestoreDeviceAsync(retry);
         }
         catch (Exception ex) { Error(ex); }
     }

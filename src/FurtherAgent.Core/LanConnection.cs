@@ -69,7 +69,12 @@ internal sealed class LanTransport(TcpClient client, SslStream stream) : IConnec
     }
     public async Task WriteAsync(JsonNode value, CancellationToken ct)
     {
-        await Frames.WriteAsync(stream, value, ct); Interlocked.Add(ref sent, Encoding.UTF8.GetByteCount(value.ToJsonString()) + 4);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        try { await Frames.WriteAsync(stream, value, deadline.Token); }
+        catch (Exception ex) when (ex is OperationCanceledException or IOException and not FrameTooLargeException)
+        { Abort(); throw; }
+        Interlocked.Add(ref sent, Encoding.UTF8.GetByteCount(value.ToJsonString()) + 4);
     }
     public void Abort() => client.Dispose();
     public async ValueTask DisposeAsync() { client.Dispose(); await stream.DisposeAsync(); }

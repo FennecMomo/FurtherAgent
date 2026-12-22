@@ -14,6 +14,11 @@ internal static class CodexLiveChecks
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = deadline.Token;
+        await using var oversized = new OversizedSummary();
+        var index = await CodexLiveHistory.ReadPageAsync(oversized, Id, "same-cursor", ct);
+        check(oversized.Limits.SequenceEqual([64, 32, 16, 8, 4, 2, 1, 1]) &&
+            index["nextCursor"]?.ToString() == "next-page",
+            "one unsplittable summary falls back to the turn index without losing its continuation cursor");
         var portPicker = new TcpListener(IPAddress.Loopback, 0);
         portPicker.Start();
         int port = ((IPEndPoint)portPicker.LocalEndpoint).Port;
@@ -56,6 +61,15 @@ internal static class CodexLiveChecks
             WebSocketMessageType.Text, true, ct).AsTask();
         Task ReplyAsync(JsonNode request, object result) => WriteAsync(new { id = request["id"], result });
         Task NotifyAsync(string method, object parameters) => WriteAsync(new { method, @params = parameters });
+        async Task OversizedResultAsync(JsonNode request)
+        {
+            var prefix = Encoding.UTF8.GetBytes("{\"id\":" + request["id"] + ",\"result\":{\"ignored\":\"");
+            await socket.SendAsync(prefix.AsMemory(), WebSocketMessageType.Text, false, ct);
+            var chunk = Enumerable.Repeat((byte)'x', 64 * 1024).ToArray();
+            for (int size = 0; size < Frames.MaxBytes; size += chunk.Length)
+                await socket.SendAsync(chunk.AsMemory(), WebSocketMessageType.Text, false, ct);
+            await socket.SendAsync("\"}}"u8.ToArray().AsMemory(), WebSocketMessageType.Text, true, ct);
+        }
 
         var init = await ReadAsync();
         check(init["method"]?.ToString() == "initialize", "shared Codex endpoint uses native initialization");
@@ -63,21 +77,59 @@ internal static class CodexLiveChecks
         var initialized = await ReadAsync();
         var resume = await ReadAsync();
         check(initialized["method"]?.ToString() == "initialized" && resume["method"]?.ToString() == "thread/resume" &&
+            resume["params"]?["initialTurnsPage"]?["itemsView"]?.ToString() == "summary" &&
             resume["params"]?["threadId"]?.ToString() == Id, "shared endpoint subscribes to the exact saved Codex thread");
-        await ReplyAsync(resume, new { thread = new { id = Id, name = "已有会话", status = new { type = "idle" }, turns = Array.Empty<object>() },
-            initialTurnsPage = new { data = Array.Empty<object>(), nextCursor = "older" }, model = "fixture", modelProvider = "openai" });
+        await OversizedResultAsync(resume);
+        var metadata = await ReadAsync();
+        check(metadata["method"]?.ToString() == "thread/resume" && metadata["params"]?["threadId"]?.ToString() == Id &&
+            metadata["params"]?["excludeTurns"]?.GetValue<bool>() == true && metadata["params"]?["initialTurnsPage"] is null,
+            "an oversized first screen resumes only metadata on the existing live socket");
+        await ReplyAsync(metadata, new { thread = new { id = Id, name = "已有会话", status = new { type = "idle" }, turns = Array.Empty<object>() },
+            model = "fixture", modelProvider = "openai" });
+        var deferred = await ReadAsync();
+        check(deferred["method"]?.ToString() == "thread/turns/list" && deferred["params"]?["cursor"] is null &&
+            deferred["params"]?["deferImages"]?.GetValue<bool>() == true,
+            "the replacement first screen explicitly defers inline images");
+        await ReplyAsync(deferred, new { data = Array.Empty<object>(), nextCursor = "older" });
         var ready = await attach;
         check(ready.Id == Id && ready.CanSend && ready.CanSteer == true && ready.CanStop == false, "shared thread reports exact live capabilities");
         var older = await ReadAsync();
         check(ready.Messages.Count == 0 && older["method"]?.ToString() == "thread/turns/list" &&
-            older["params"]?["cursor"]?.ToString() == "older", "shared attach returns the first page before hydrating older turns");
+            older["params"]?["cursor"]?.ToString() == "older" && older["params"]?["deferImages"]?.GetValue<bool>() == true &&
+            older["params"]?["itemsView"]?.ToString() == "summary", "shared attach loads compact history without inline image data");
+        // Reproduce a native page crossing 32 MiB. The reader must drain to
+        // EndOfMessage, retry only this cursor and process subsequent live frames.
+        await OversizedResultAsync(older);
+        var retry = await ReadAsync();
+        check(retry["method"]?.ToString() == "thread/turns/list" && retry["params"]?["cursor"]?.ToString() == "older" &&
+            retry["params"]?["limit"]?.GetValue<int>() < older["params"]?["limit"]?.GetValue<int>(),
+            "oversized local history result retries the same cursor at a smaller size on the original live socket");
+        older = retry;
+        var detailed = new TaskCompletionSource<SessionView>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.Changed += view => { if (view.Messages.Any(m => m.Text == "追加输入")) detailed.TrySetResult(view); };
         await ReplyAsync(older, new { data = new object[] { new { id = "old-turn", status = "completed",
-            items = new[] { new { id = "old-reply", type = "agentMessage", text = "旧回复" } } },
+            itemsView = "summary", items = new[] { new { id = "old-reply", type = "agentMessage", text = "旧回复" } } },
             new { id = "stale", status = "inProgress", items = Array.Empty<object>() } } });
         var hydrated = await olderReady.Task.WaitAsync(ct);
         check(hydrated.Status == "idle" && hydrated.TurnId is null && hydrated.CanStop == false,
             "an unfinished historical turn cannot hijack steering or stop after a later completion");
         check(!finished.Task.IsCompleted, "hydrating older completed turns does not emit a completion notification");
+        var details = await ReadAsync();
+        check(details["method"]?.ToString() == "thread/items/list" && details["params"]?["turnId"]?.ToString() == "old-turn" &&
+            details["params"]?["deferOutput"]?["commandExecution"]?.GetValue<bool>() == true,
+            "item hydration defers raw command output and addresses the exact turn");
+        await ReplyAsync(details, new { data = new[] { new { turnId = "old-turn",
+            item = new { id = "steer", type = "steeringUserMessage", status = "accepted", input = new[] { new { type = "text", text = "追加输入" } } } } },
+            nextCursor = "more-items" });
+        var more = await ReadAsync();
+        check(more["params"]?["cursor"]?.ToString() == "more-items", "turn details follow the item continuation cursor");
+        // This partial page omits the answer already available in the summary.
+        await ReplyAsync(more, new { data = new object[] {
+            new { turnId = "old-turn", item = new { id = "c", type = "commandExecution", command = "git status", aggregatedOutput = "private-output" } } } });
+        var expanded = await detailed.Task.WaitAsync(ct);
+        check(expanded.Messages.First().Text == "追加输入" && expanded.Messages.Last().Text == "旧回复" &&
+            expanded.Messages.Count == 3 && !Json.Node(expanded).ToJsonString().Contains("private-output"),
+            "deferred item pages restore steering and operation order without retaining tool payloads");
 
         var uncertain = controller.SendAsync("未收到确认", ct);
         await ReplyAsync(await ReadAsync(), new { });
@@ -200,5 +252,20 @@ internal static class CodexLiveChecks
         var second = await nextFailure.Task.WaitAsync(ct);
         check(failures.Count == 2 && second.Detail.Contains("已被使用") && second.EventId != failures.First().EventId,
             "duplicate turn callbacks and interruptions are silent while a new failed turn has its own reason");
+    }
+
+    private sealed class OversizedSummary : ICodexMetadata
+    {
+        public List<int> Limits { get; } = [];
+        public Task<JsonNode> CallAsync(string method, object args, CancellationToken ct)
+        {
+            var request = Json.Node(args);
+            if (method != "thread/turns/list" || request["cursor"]?.ToString() != "same-cursor" ||
+                request["threadId"]?.ToString() != Id || Limits.Count >= 8) throw new InvalidOperationException();
+            Limits.Add(request["limit"]!.GetValue<int>());
+            if (request["itemsView"]?.ToString() != "notLoaded") throw new CodexHistoryPageTooLargeException();
+            return Task.FromResult(Json.Node(new { data = new[] { new { id = "large", itemsView = "notLoaded" } }, nextCursor = "next-page" }));
+        }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }

@@ -100,11 +100,14 @@ public sealed class DeviceHost : IAsyncDisposable
     {
         while (!lifetime.IsCancellationRequested)
         {
+            int trace = ConnectionDiagnostics.NewId();
+            long started = Environment.TickCount64;
             using var cycle = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
             var tasks = new List<Task>();
             try
             {
                 socket ??= control = await OpenControlAsync(cycle.Token);
+                ConnectionDiagnostics.Record("host-control", "open", trace);
                 using var stop = cycle.Token.Register(socket.Abort);
                 while (true)
                 {
@@ -118,7 +121,14 @@ public sealed class DeviceHost : IAsyncDisposable
                     else throw new IOException("未知的中继控制消息。");
                 }
             }
-            catch (Exception ex) { if (!lifetime.IsCancellationRequested) Status?.Invoke("服务连接中断，正在重连：" + ex.Message); }
+            catch (Exception ex)
+            {
+                if (!lifetime.IsCancellationRequested)
+                {
+                    ConnectionDiagnostics.Record("host-control", "lost", trace, started, ex);
+                    Status?.Invoke("服务连接中断，正在重连：" + ex.Message);
+                }
+            }
             finally
             {
                 cycle.Cancel(); if (socket is not null) await socket.DisposeAsync();
@@ -131,11 +141,16 @@ public sealed class DeviceHost : IAsyncDisposable
                 {
                     await Task.Delay(TimeSpan.FromSeconds(Math.Min(15, Math.Pow(2, Math.Min(attempt++, 4)))), lifetime.Token);
                     socket = control = await OpenControlAsync(lifetime.Token);
+                    ConnectionDiagnostics.Record("host-control", "recovered", trace, started, count: attempt);
                     Status?.Invoke("已恢复中继连接，等待远程端连接。");
                     break;
                 }
                 catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { break; }
-                catch (Exception ex) { Status?.Invoke("正在重连中继服务：" + ex.Message); }
+                catch (Exception ex)
+                {
+                    ConnectionDiagnostics.Record("host-control", "retry-failed", trace, started, ex, count: attempt);
+                    Status?.Invoke("正在重连中继服务：" + ex.Message);
+                }
             }
         }
     }
@@ -151,7 +166,14 @@ public sealed class DeviceHost : IAsyncDisposable
             if (hello["ok"]?.GetValue<bool>() != true) throw new IOException(hello["error"]?.ToString() ?? "连接授权失败。");
             await ServePeerAsync(socket, ct);
         }
-        catch (Exception ex) { if (!ct.IsCancellationRequested) Status?.Invoke("远程会话连接结束：" + ex.Message); }
+        catch (Exception ex)
+        {
+            if (!ct.IsCancellationRequested)
+            {
+                ConnectionDiagnostics.Record("host-join", "failed", error: ex);
+                Status?.Invoke("远程会话连接结束：" + ex.Message);
+            }
+        }
     }
     private Task ServePeerAsync(IConnectionTransport socket, CancellationToken ct) => ServeSessionPeerAsync(socket, ct, true);
 
@@ -181,6 +203,9 @@ public sealed class DeviceHost : IAsyncDisposable
 
     private async Task ServeSessionPeerAsync(IConnectionTransport socket, CancellationToken ct, bool physical)
     {
+        int trace = ConnectionDiagnostics.NewId();
+        long started = Environment.TickCount64;
+        string scope = physical ? "host-peer" : "host-channel";
         try
         {
             using var stop = ct.Register(socket.Abort);
@@ -237,21 +262,29 @@ public sealed class DeviceHost : IAsyncDisposable
             int lastIncremental = 0;
             var sync = new SessionSyncEncoder();
             var updates = Channel.CreateBounded<SessionView>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest });
-            var completions = Channel.CreateBounded<(string Method, object Notice)>(new BoundedChannelOptions(128) { FullMode = BoundedChannelFullMode.Wait });
+            var completions = Channel.CreateBounded<(string Method, object Notice)>(
+                new BoundedChannelOptions(128) { FullMode = BoundedChannelFullMode.DropOldest },
+                _ => ConnectionDiagnostics.Record(scope, "notice-backlog", trace, started));
             // The root stream carries global result notices once. Mini peers
             // only consume their selected session updates.
             if (physical)
             {
-                adapter.Completed += completion => { if (!completions.Writer.TryWrite(("session-completed", completion))) socket.Abort(); };
-                adapter.Failed += failure => { if (!completions.Writer.TryWrite(("session-failed", failure))) socket.Abort(); };
+                adapter.Completed += completion => completions.Writer.TryWrite(("session-completed", completion));
+                adapter.Failed += failure => completions.Writer.TryWrite(("session-failed", failure));
             }
-            SessionView? newest = null, attachedSnapshot = null;
+            SessionView? newest = null, attachedSnapshot = null, lastDisplay = null;
+            object enqueue = new();
             adapter.Changed += view =>
             {
-                Volatile.Write(ref newest, view);
-                updates.Writer.TryWrite(view);
+                lock (enqueue)
+                {
+                    Volatile.Write(ref newest, view);
+                    updates.Writer.TryWrite(view);
+                }
             };
-            adapter.Faulted += message => { Status?.Invoke(message); socket.Abort(); };
+            // The hub publishes a read-only view only to subscribers of the
+            // affected session. Other sessions and the device stay connected.
+            adapter.Faulted += _ => ConnectionDiagnostics.Record(scope, "adapter-fault", trace, started);
             string? attachedSession = null;
             var chatImages = new ChatImageFiles(agents.CodexGeneratedImagesRoot);
             // The response and the push stream must agree on the selected session.
@@ -280,9 +313,16 @@ public sealed class DeviceHost : IAsyncDisposable
             {
                 view = OperationSummary.ForTransport(view);
                 if (!SupportsFiles(adapter.Info)) return view;
-                try { view = ChatPresentation.IncludeFiles(view, files.Value.List(view.Id)); }
-                catch (IOException) { view = view with { StatusDetail = view.StatusDetail + " · 输出文件列表暂不可用，请打开会话文件查看。" }; }
-                return adapter.Info.Id == "codex" ? chatImages.Project(view) : view;
+                try
+                {
+                    view = ChatPresentation.IncludeFiles(view, files.Value.List(view.Id));
+                    return adapter.Info.Id == "codex" ? chatImages.Project(view) : view;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+                {
+                    ConnectionDiagnostics.Record(scope, "files-unavailable", trace, started, ex);
+                    return view with { StatusDetail = view.StatusDetail + " · 输出文件列表暂不可用，请打开会话文件查看。" };
+                }
             }
             async Task<JsonNode> Attach(string id, CancellationToken token)
             {
@@ -298,14 +338,37 @@ public sealed class DeviceHost : IAsyncDisposable
                     historySource = view; attachedSession = view.Id;
                     attachedSnapshot = snapshot;
                     sync.ResetBaseline();
-                    return Json.Node(UseHistoryPaging() ? HistoryPaging.Latest(view, Volatile.Read(ref paged) >= 2, Volatile.Read(ref paged) >= 3) : view);
+                    lastDisplay = UseHistoryPaging() ? HistoryPaging.Latest(view, Volatile.Read(ref paged) >= 2, Volatile.Read(ref paged) >= 3) : view;
+                    return Json.Node(lastDisplay);
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // The adapter has already switched. The old selection is no longer safe.
-                    socket.Abort();
+                    // The adapter switched before projection failed. Invalidate
+                    // selection-specific actions instead of disconnecting the device.
+                    historySource = null; attachedSession = null; attachedSnapshot = null; lastDisplay = null;
+                    sync.ResetBaseline();
+                    ConnectionDiagnostics.Record(scope, "attach-projection-failed", trace, started, ex);
                     throw;
                 }
+            }
+            async Task<JsonNode> Resync(CancellationToken token)
+            {
+                await publication.WaitAsync(token);
+                try
+                {
+                    lock (enqueue)
+                    {
+                        if (attachedSession is null || newest is not { } latest || latest.Id != attachedSession)
+                            throw new IOException("请重新打开对应会话。");
+                        // Rebuild from the current subscription, never repeat attach,
+                        // create, send, approval or any other agent operation.
+                        sync.ResetBaseline();
+                        attachedSnapshot = null;
+                        updates.Writer.TryWrite(latest);
+                        return Json.Node(true);
+                    }
+                }
+                finally { publication.Release(); }
             }
             string FileSession(JsonNode? args)
             {
@@ -334,7 +397,7 @@ public sealed class DeviceHost : IAsyncDisposable
             peer.Handler = async (method, args, token) =>
             {
                 if (method is "send" or "interrupt" or "interrupt-send" or "respond" or "settings" or "configure" or "configure-permissions"
-                    && args?["session"] is { } expected && expected.ToString() != attachedSession)
+                    && (attachedSession is null || args?["session"] is { } expected && expected.ToString() != attachedSession))
                     throw new IOException("当前会话已切换，请重新打开目标会话再操作。");
                 return await HandleAsync(method, args, token);
             };
@@ -343,7 +406,8 @@ public sealed class DeviceHost : IAsyncDisposable
                 "history-mode" => Json.Node(new { enabled = Interlocked.Exchange(ref paged, args?["version"]?.GetValue<int>() is 3 ? 3 : args?["version"]?.GetValue<int>() is 2 ? 2 : 1) >= 0, version = Volatile.Read(ref paged) }),
                 "history" => Json.Node(HistoryPaging.Page(historySource is { } history && history.Id == FileSession(args) ? history : throw new IOException("请先打开会话。"),
                     args!["before"]!.GetValue<int>(), args["revision"]!.GetValue<string>(), Volatile.Read(ref paged) >= 2, Volatile.Read(ref paged) >= 3)),
-                "session-sync" => Json.Node(new { incremental = Interlocked.Exchange(ref incremental, args?["version"]?.GetValue<int>() >= 2 ? 2 : 1) >= 0, version = Volatile.Read(ref incremental), transportPing = true, sessionChannels = physical ? 1 : 0, publicP2p = publicPeerAvailable ? 1 : 0 }),
+                "session-sync" => NegotiateSync(args),
+                "session-resync" => await Resync(token),
                 "session-channel/open" when channels is not null => await channels.AcceptAsync(args, token),
                 "p2p/offer" when publicPeerAvailable => await AcceptPublicOffer(args, token),
                 "lan-info" => lan is null ? null : Json.Node(lan.Pairing),
@@ -366,15 +430,30 @@ public sealed class DeviceHost : IAsyncDisposable
                 "respond" => await Execute(() => adapter.RespondAsync(args!["id"]!.GetValue<string>(), args["decision"]?.GetValue<string>() ?? "", args["response"], token)),
                 _ => throw new IOException("未知操作。")
             };
+            JsonNode NegotiateSync(JsonNode? args)
+            {
+                int version = Math.Clamp(args?["version"]?.GetValue<int>() ?? 1, 1, SessionSyncEncoder.ProtocolVersion);
+                Volatile.Write(ref incremental, version);
+                return Json.Node(new { incremental = true, version, transportPing = true,
+                    sessionChannels = physical ? 1 : 0, publicP2p = publicPeerAvailable ? 1 : 0 });
+            }
             peer.Start();
+            ConnectionDiagnostics.Record(scope, "open", trace);
             var completionPump = Task.Run(async () =>
             {
                 try
                 {
                     await foreach (var completion in completions.Reader.ReadAllAsync(pumping.Token))
-                        await peer.NotifyAsync(completion.Method, completion.Notice);
+                    {
+                        try { await peer.NotifyAsync(completion.Method, completion.Notice); }
+                        catch (Exception ex) when (ex is not OutOfMemoryException)
+                        {
+                            if (peer.IsClosed || pumping.IsCancellationRequested) break;
+                            ConnectionDiagnostics.Record(scope, "notice-failed", trace, started, ex);
+                        }
+                    }
                 }
-                catch (Exception) { socket.Abort(); }
+                catch (OperationCanceledException) when (pumping.IsCancellationRequested) { }
             });
             if (physical) Status?.Invoke(socket switch
             {
@@ -382,6 +461,15 @@ public sealed class DeviceHost : IAsyncDisposable
                 PublicPeerTransport => "控制端已通过点对点直连。",
                 _ => "远程端已通过服务端中继连接。"
             });
+            async Task PushDisplay(SessionView display)
+            {
+                int mode = Volatile.Read(ref incremental);
+                if (mode != lastIncremental) { sync.ResetBaseline(mode >= 2, mode >= 3); lastIncremental = mode; }
+                var update = sync.Encode(display);
+                if (update is null) return;
+                await peer.NotifyAsync(mode > 0 ? "session-update" : "session", mode > 0 ? (object)update : display);
+                lastDisplay = display;
+            }
             var pump = Task.Run(async () =>
             {
                 try
@@ -396,26 +484,53 @@ public sealed class DeviceHost : IAsyncDisposable
                             if (view.Id != attachedSession || ReferenceEquals(view, attachedSnapshot) ||
                                 !ReferenceEquals(view, Volatile.Read(ref newest))) continue;
                             attachedSnapshot = null;
-                            int mode = Volatile.Read(ref incremental);
-                            if (mode != lastIncremental) { sync.ResetBaseline(mode >= 2); lastIncremental = mode; }
                             var enriched = WithFiles(view);
+                            var display = UseHistoryPaging() ? HistoryPaging.Latest(enriched, Volatile.Read(ref paged) >= 2, Volatile.Read(ref paged) >= 3) : enriched;
+                            await PushDisplay(display);
                             historySource = enriched;
-                            if (UseHistoryPaging()) enriched = HistoryPaging.Latest(enriched, Volatile.Read(ref paged) >= 2, Volatile.Read(ref paged) >= 3);
-                            var update = sync.Encode(enriched);
-                            if (update is null) continue;
-                            await peer.NotifyAsync(mode > 0 ? "session-update" : "session", mode > 0 ? (object)update : enriched);
+                        }
+                        catch (Exception ex) when (ex is not OutOfMemoryException)
+                        {
+                            if (peer.IsClosed || pumping.IsCancellationRequested) break;
+                            // The encoder may have advanced before serialization
+                            // failed. The next successful push must be standalone.
+                            sync.ResetBaseline();
+                            ConnectionDiagnostics.Record(scope, "snapshot-failed", trace, started, ex);
+                            // Keep the last readable page, never leave stale turn
+                            // controls or approval buttons enabled on the client.
+                            if (lastDisplay is { } previous && previous.Id == attachedSession)
+                            {
+                                try
+                                {
+                                    await PushDisplay(previous with { Status = "readOnly", TurnId = null, Prompts = [],
+                                        CanSend = false, CanStop = false, CanConfigure = false,
+                                        StatusDetail = "本次会话更新失败，已保留上次记录。请刷新会话。" });
+                                }
+                                catch (Exception notice) when (notice is not OutOfMemoryException)
+                                { ConnectionDiagnostics.Record(scope, "snapshot-warning-failed", trace, started, notice); }
+                                finally { sync.ResetBaseline(); }
+                            }
                         }
                         finally { publication.Release(); }
                         await Task.Delay(500, pumping.Token);
                     }
                 }
-                catch (Exception) { socket.Abort(); }
+                catch (OperationCanceledException) when (pumping.IsCancellationRequested) { }
             });
             await peer.Completion!;
+            ConnectionDiagnostics.Record(scope, ct.IsCancellationRequested ? "shutdown" : "closed",
+                trace, started, peer.Failure, socket.ReceivedBytes);
             updates.Writer.TryComplete(); completions.Writer.TryComplete(); pumping.Cancel(); await Task.WhenAll(pump, completionPump);
             if (physical) Status?.Invoke("远程端已断开，授权码仍可用于连接。");
         }
-        catch (Exception ex) { if (!ct.IsCancellationRequested) Status?.Invoke("连接结束：" + ex.Message); }
+        catch (Exception ex)
+        {
+            if (!ct.IsCancellationRequested)
+            {
+                ConnectionDiagnostics.Record(scope, "peer-failed", trace, started, ex);
+                Status?.Invoke("连接结束：" + ex.Message);
+            }
+        }
     }
     private static async Task<JsonNode?> Execute(Func<Task> operation) { await operation(); return Json.Node(new { ok = true }); }
     public async ValueTask DisposeAsync()
@@ -439,6 +554,11 @@ public sealed class DeviceHost : IAsyncDisposable
 
 public sealed class RemoteDevice(bool autoReconnect = true) : IAsyncDisposable
 {
+    private readonly int trace = ConnectionDiagnostics.NewId();
+    internal int TraceId => trace;
+    private readonly SemaphoreSlim checking = new(1, 1);
+    private long connectedTick;
+    internal bool CheckingAgain { get; private set; }
     private readonly SemaphoreSlim reconnectWake = new(0, 1);
     public bool IsReconnecting { get; private set; }
     public void WakeReconnect()
@@ -449,32 +569,63 @@ public sealed class RemoteDevice(bool autoReconnect = true) : IAsyncDisposable
     public async Task<bool> CheckConnectionAsync(CancellationToken ct = default)
     {
         if (!IsConnected) { WakeReconnect(); return false; }
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, ct);
+        try { await checking.WaitAsync(stop.Token); }
+        catch (OperationCanceledException) { return false; }
+        try { return await CheckPeerAsync(stop.Token); }
+        finally { CheckingAgain = false; checking.Release(); }
+    }
+    private async Task<bool> CheckPeerAsync(CancellationToken ct)
+    {
+        if (!IsConnected) return false;
         var checkedPeer = Peer;
         var checkedSocket = socket;
-        long receivedBefore = checkedSocket?.ReceivedBytes ?? 0;
+        long receivedBefore = checkedSocket?.ReceivedBytes ?? 0, messagesBefore = checkedPeer.ReceivedMessages;
+        bool Current() => !ct.IsCancellationRequested && IsConnected &&
+            ReferenceEquals(checkedPeer, Peer) && ReferenceEquals(checkedSocket, socket);
         // Legacy hosts serialize agents behind sends. Do not mistake a long operation
         // for a dead socket; their WebSocket keepalive still detects transport failure.
         if (!checkedPeer.SupportsTransportPing && checkedPeer.HasPendingCalls) return true;
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(4));
-        try
+        for (int attempt = 1; Current(); attempt++)
         {
-            await checkedPeer.CallAsync(checkedPeer.SupportsTransportPing ? "transport-ping" : "agents", null, timeout.Token);
-            return ReferenceEquals(checkedPeer, Peer) && IsConnected;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(4));
+            try
+            {
+                await checkedPeer.CallAsync(checkedPeer.SupportsTransportPing ? "transport-ping" : "agents", null, timeout.Token);
+                if (attempt > 1) ConnectionDiagnostics.Record("heartbeat", "recovered", trace, connectedTick);
+                return Current();
+            }
+            catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException
+                or WebSocketException or SocketException or ObjectDisposedException)
+            {
+                if (!Current()) return false;
+                // A response in flight or a late pong still proves end-to-end progress.
+                // A caller cancelling a probe or switching transport never aborts a peer.
+                long progress = (checkedSocket?.ReceivedBytes ?? 0) - receivedBefore;
+                if (progress > 0 || checkedPeer.ReceivedMessages > messagesBefore)
+                {
+                    ConnectionDiagnostics.Record("heartbeat", "inbound-progress", trace, connectedTick, ex,
+                        bytes: progress, count: attempt);
+                    return true;
+                }
+                if (!checkedPeer.SupportsTransportPing && checkedPeer.HasPendingCalls) return true;
+                if (attempt == 1)
+                {
+                    CheckingAgain = true;
+                    ConnectionDiagnostics.Record("heartbeat", "retry", trace, connectedTick, ex);
+                    continue;
+                }
+                if (Current())
+                {
+                    ConnectionDiagnostics.Record("heartbeat", "no-progress-abort", trace, connectedTick, ex, count: attempt);
+                    checkedSocket?.Abort();
+                    WakeReconnect();
+                }
+                return false;
+            }
         }
-        catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException
-            or System.Net.WebSockets.WebSocketException or ObjectDisposedException)
-        {
-            // A large JSON response must finish before the reader can dispatch a pong.
-            // Receiving new fragments proves liveness; a stalled connection still fails the probe.
-            if (!ct.IsCancellationRequested && !lifetime.IsCancellationRequested && IsConnected &&
-                ReferenceEquals(checkedPeer, Peer) && ReferenceEquals(checkedSocket, socket) &&
-                (checkedSocket?.ReceivedBytes ?? 0) > receivedBefore) return true;
-            if (!checkedPeer.SupportsTransportPing && checkedPeer.HasPendingCalls && IsConnected) return true;
-            if (!ct.IsCancellationRequested && !lifetime.IsCancellationRequested && ReferenceEquals(checkedPeer, Peer))
-            { socket?.Abort(); WakeReconnect(); }
-            return false;
-        }
+        return false;
     }
     public DateTimeOffset? ConnectedAt { get; private set; }
     public DateTimeOffset? DisconnectedAt { get; private set; }
@@ -506,15 +657,14 @@ public sealed class RemoteDevice(bool autoReconnect = true) : IAsyncDisposable
     }
     private RpcPeer NewPeer(IConnectionTransport connection)
     {
-        var peer = new RpcPeer(connection); var sync = new SessionSyncDecoder();
+        var peer = new RpcPeer(connection); var sync = new SessionUpdateReader(peer);
         peer.SessionChannels = new SessionChannelMultiplexer(peer);
         peer.Notification += (method, node) =>
         {
             if (method.StartsWith("session-channel/", StringComparison.Ordinal)) return;
             if (method == "session-update")
             {
-                var view = sync.Apply(Json.Read<SessionUpdate>(node));
-                if (Peer == peer) Notification?.Invoke("session", Json.Node(view));
+                if (sync.Read(node) is { } view && Peer == peer) Notification?.Invoke("session", Json.Node(view));
             }
             else if (Peer == peer) Notification?.Invoke(method, node);
         };
@@ -528,9 +678,17 @@ public sealed class RemoteDevice(bool autoReconnect = true) : IAsyncDisposable
     }
     private async Task OpenAsync(RegistryClient registry, string code, CancellationToken ct)
     {
-        try { await OpenConnectionAsync(registry, code, ct); }
-        catch
+        long opening = Environment.TickCount64;
+        try
         {
+            await OpenConnectionAsync(registry, code, ct);
+            connectedTick = Environment.TickCount64;
+            ConnectionDiagnostics.Record("controller", socket is WebSocketTransport ? "wss-or-ws-open" : "direct-open", trace);
+        }
+        catch (Exception ex)
+        {
+            if (!ct.IsCancellationRequested)
+                ConnectionDiagnostics.Record("controller", "open-failed", trace, opening, ex);
             socket?.Abort();
             if (Peer is not null) await Peer.DisposeAsync();
             if (socket is not null) await socket.DisposeAsync();
@@ -597,7 +755,7 @@ public sealed class RemoteDevice(bool autoReconnect = true) : IAsyncDisposable
     {
         try
         {
-            var capabilities = await peer.CallAsync("session-sync", new { version = 2 }, ct);
+            var capabilities = await peer.CallAsync("session-sync", new { version = SessionSyncEncoder.ProtocolVersion }, ct);
             peer.SupportsTransportPing = capabilities?["transportPing"]?.GetValue<bool>() == true;
             peer.SupportsSessionChannels = capabilities?["sessionChannels"]?.GetValue<int>() >= 1;
             return capabilities?["publicP2p"] is JsonValue p2p && p2p.TryGetValue<int>(out int version) && version == 1;
@@ -701,6 +859,8 @@ public sealed class RemoteDevice(bool autoReconnect = true) : IAsyncDisposable
                 continue;
             }
             DisconnectedAt = DateTimeOffset.UtcNow;
+            long lost = Environment.TickCount64;
+            ConnectionDiagnostics.Record("controller", "disconnected", trace, connectedTick, observed.Failure, ReceivedBytes);
             IsReconnecting = autoReconnect;
             // Keep a usable relay long enough to recover when a previously
             // working direct path fails because UDP or the network changed.
@@ -716,6 +876,7 @@ public sealed class RemoteDevice(bool autoReconnect = true) : IAsyncDisposable
                     await reconnectWake.WaitAsync(TimeSpan.FromSeconds(Math.Min(15, Math.Pow(2, Math.Min(attempt++, 4)))), lifetime.Token);
                     await OpenAsync(registry, code, lifetime.Token);
                     ReconnectCount++;
+                    ConnectionDiagnostics.Record("controller", "recovered", trace, lost, count: attempt);
                     IsReconnecting = false;
                     ConnectionChanged?.Invoke(true, "已恢复连接 · " + ConnectionKind);
                     Reconnected?.Invoke();
@@ -728,12 +889,18 @@ public sealed class RemoteDevice(bool autoReconnect = true) : IAsyncDisposable
                     // Keep retrying; only an explicit disconnect should stop recovery.
                     ConnectionChanged?.Invoke(false, "接入端暂时离线或授权码无效，等待设备重新上线…");
                 }
-                catch (Exception ex) { ConnectionChanged?.Invoke(false, "正在重连：" + ex.Message); }
+                catch (Exception ex)
+                {
+                    ConnectionDiagnostics.Record("controller", "retry-failed", trace, error: ex, count: attempt);
+                    ConnectionChanged?.Invoke(false, "正在重连：" + ex.Message);
+                }
             }
         }
     }
     public async ValueTask DisposeAsync()
     {
+        if (connectedTick != 0 && !lifetime.IsCancellationRequested)
+            ConnectionDiagnostics.Record("controller", "shutdown", trace, connectedTick, bytes: ReceivedBytes);
         IsReconnecting = false;
         lifetime.Cancel(); socket?.Abort();
         if (supervisor is not null) await supervisor;

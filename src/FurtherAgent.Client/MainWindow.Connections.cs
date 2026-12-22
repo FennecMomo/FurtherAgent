@@ -163,11 +163,14 @@ public partial class MainWindow
     {
         string? id = activeDevice == device ? selectedId : device.SelectedId;
         int version = selectionVersion;
-        var view = await ReadDeviceSessionAsync(device, id, version, refreshSessions: true);
+        // A reconnect only lost the subscription. Don't put a full catalog read
+        // on the critical path when the selected session is already known.
+        bool refresh = id is null || !device.Sessions.Any(s => s.Id == id);
+        var view = await ReadDeviceSessionAsync(device, id, version, refreshSessions: refresh);
         if (activeDevice == device)
         {
             if (version != selectionVersion || selectedId != id) return;
-            sessions = device.Sessions; Filter();
+            if (refresh) { sessions = device.Sessions; Filter(); }
             if (view is not null) Render(view);
         }
         else if (view is not null && device.SelectedId == id) device.View = view;

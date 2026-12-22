@@ -1,5 +1,7 @@
 # FurtherAgent
 
+**Windows 与接入端 0.18.12 / Android 普通版 0.14.13 / Lite 0.1.4（源码）** 修复打开大型 Codex 会话后反复断线的问题。接入端分页读取历史，单个会话异常时保留设备连接。控制端会复查超时的心跳，重连时优先恢复当前会话，不重发未确认的操作。使用原有 HTTPS/WSS 中继即可，建议先更新家里的接入端，再更新控制端。[增量同步与版本兼容](docs/Text-Delta-Sync.md)
+
 **Windows 与接入端 0.18.11 / Android 普通版 0.14.12** Codex 主版空闲时直接发送，执行中直接追加到当前轮次。主窗口、Mini 和手机支持中途停止。会话模型可在执行中选择，从后续轮次生效。只提供队列的接入端仅可查看历史，FurtherAgent 不再向 Codex 队列写入消息。在运行 Codex 的电脑上打开「设置 → 共享本机 Agent → 启动实时 Codex」。[首次启用及兼容说明](docs/Codex-Shared-App-Server.md)
 
 **Windows 与接入端 0.18.9 / Android 0.14.11 / Lite 0.1.2** 内置中继改用 HTTPS/WSS，保留原配对和直连。切换会话和重连时核对目标。Windows 在「设置 → 管理已保存连接」逐台管理设备，删除连接和重置本机配对码需要确认。Lite 新建对话会保留文字草稿，其他设备上的旧对话转为只读。安卓可以取消上传、移除附件，更新应用前会核对包名、版本和签名。[Lite 使用说明](docs/Codex-Lite.md) · [文件与图片交互](docs/File-Transfer.md)

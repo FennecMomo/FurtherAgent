@@ -52,6 +52,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     {
         observed = value;
         savedQueue?.SetObserved(value);
+        live?.SetObserved(value);
     }
     public CodexDesktopAdapter(string? codexHome = null) => home = codexHome ??
         Environment.GetEnvironmentVariable("CODEX_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
@@ -169,6 +170,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
             connected.Completed += completion => Completed?.Invoke(completion);
             if (lite is not null) connected.Failed += failure => Failed?.Invoke(failure);
             live = connected;
+            connected.SetObserved(observed);
             try
             {
                 var view = await connected.AttachAsync(endpoint, ct);
@@ -495,7 +497,9 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         return state ?? throw new IOException("请先选择会话。");
     }
 
-    public static SessionView ToView(JsonNode s)
+    public static SessionView ToView(JsonNode s) => ToView(s, null);
+
+    internal static SessionView ToView(JsonNode s, IReadOnlyDictionary<string, List<ChatEntry>>? projected)
     {
         var turns = s["turnHistory"]?["history"]?["entitiesByKey"] is JsonObject entities
             ? entities.Select(p => p.Value!).OrderBy(t => t["turnStartedAtMs"]?.GetValue<double>() ?? 0).ToArray()
@@ -506,6 +510,11 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         // Keep projected history on the host. Controllers receive bounded pages.
         foreach (var t in turns.Reverse())
         {
+            if (projected is not null && projected.TryGetValue(Text(t["id"]), out var previous))
+            {
+                for (int i = previous.Count - 1; i >= 0; i--) messages.Add(previous[i]);
+                continue;
+            }
             foreach (var item in (t["items"]?.AsArray() ?? []).Reverse())
             {
                 string kind = Text(item?["type"]);

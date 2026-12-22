@@ -17,6 +17,9 @@ internal sealed class CodexLiveSession : IAsyncDisposable
     private JsonObject? thread;
     private JsonObject settings = [];
     private Task? earlierHistory;
+    private TaskCompletionSource? unobserved;
+    private readonly Dictionary<string, List<ChatEntry>> projectedHistory = new(StringComparer.Ordinal);
+    private string? historyWarning;
     private int deltaPending;
     private bool waitingForTurn;
     private long settingsRevision;
@@ -53,11 +56,15 @@ internal sealed class CodexLiveSession : IAsyncDisposable
             if (thread is not null) return View();
         }
         await connection.OpenAsync(endpoint, ct);
-        var reply = await connection.CallAsync("thread/resume", new { threadId, excludeTurns = true,
-            initialTurnsPage = new { limit = 16, sortDirection = "desc", itemsView = "full" } }, ct);
+        var reply = await CodexLiveHistory.ResumeAsync(connection, threadId, ct);
         if (reply["thread"] is not JsonObject snapshot || Text(snapshot["id"]) != threadId)
             throw new IOException("共享 Codex App Server 返回了不同的会话。");
         var page = reply["initialTurnsPage"];
+        if (page is null)
+        {
+            try { page = await CodexLiveHistory.ReadPageAsync(connection, threadId, null, ct); }
+            catch (CodexAppServerRequestException ex) when (ex.MethodNotFound) { /* Legacy thread/read below. */ }
+        }
         if (page?["data"] is JsonArray recent)
             snapshot["turns"] = new JsonArray(recent.Reverse().Select(turn => turn?.DeepClone()).ToArray());
         else snapshot = await CodexSavedSession.ReadThreadAsync(connection, id, ct);
@@ -65,46 +72,147 @@ internal sealed class CodexLiveSession : IAsyncDisposable
         {
             thread = (JsonObject)snapshot.DeepClone();
             thread["turns"] ??= new JsonArray();
-            settings = (JsonObject)reply.DeepClone();
-            settings.Remove("thread");
+            settings = new JsonObject(reply.AsObject()
+                .Where(p => p.Key is not ("thread" or "initialTurnsPage"))
+                .Select(p => KeyValuePair.Create(p.Key, p.Value?.DeepClone())));
             foreach (var update in early) Apply(update.Method, update.Args, update.Request, bootstrap: true);
             early.Clear();
-            if (Text(page?["nextCursor"]) is { Length: > 0 } cursor)
+            string cursor = Text(page?["nextCursor"]);
+            if (cursor.Length > 0 || Turns.Any(NeedsItems))
                 earlierHistory = ReadEarlierAsync(cursor, lifetime.Token);
             return View();
         }
     }
 
+    public void SetObserved(bool observed)
+    {
+        // A viewer leaving must not cancel the shared subscription or the turn.
+        // Pause background hydration only, and resume from the same page.
+        if (observed) Interlocked.Exchange(ref unobserved, null)?.TrySetResult();
+        else Interlocked.CompareExchange(ref unobserved, new(TaskCreationOptions.RunContinuationsAsynchronously), null);
+    }
+
+    private Task WaitForObserverAsync(CancellationToken ct) =>
+        Volatile.Read(ref unobserved)?.Task.WaitAsync(ct) ?? Task.CompletedTask;
+
+    private static bool NeedsItems(JsonNode? turn) => Text(turn?["itemsView"]) is "summary" or "notLoaded";
+
     private async Task ReadEarlierAsync(string cursor, CancellationToken ct)
     {
+        long started = Environment.TickCount64;
         try
         {
             await Task.Delay(250, ct);
+            await WaitForObserverAsync(ct);
             var turns = new List<JsonNode>();
             var cursors = new HashSet<string>(StringComparer.Ordinal);
-            while (cursor.Length > 0 && cursors.Add(cursor))
+            while (cursor.Length > 0)
             {
-                var page = await connection.CallAsync("thread/turns/list",
-                    new { threadId, cursor, limit = 64, sortDirection = "desc", itemsView = "full" }, ct);
+                if (!cursors.Add(cursor)) throw new IOException("Codex 历史分页游标重复。");
+                await WaitForObserverAsync(ct);
+                var page = await CodexLiveHistory.ReadPageAsync(connection, threadId, cursor, ct);
                 if (page["data"] is not JsonArray entries) throw new IOException("Codex 返回了无效的历史页。");
                 turns.AddRange(entries.OfType<JsonObject>());
                 cursor = Text(page["nextCursor"]);
             }
+            string[] summaries;
             lock (gate)
             {
-                int index = 0;
-                foreach (var turn in turns.AsEnumerable().Reverse())
-                    if (FindTurn(Text(turn["id"])) is null) Turns.Insert(index++, turn.DeepClone());
-                if (index > 0) Changed?.Invoke(View());
+                var known = Turns.Select(t => Text(t?["id"])).ToHashSet(StringComparer.Ordinal);
+                var older = turns.AsEnumerable().Reverse().Where(t => known.Add(Text(t["id"]))).ToList();
+                if (older.Count > 0)
+                {
+                    var combined = new JsonArray(older.Select(t => t.DeepClone()).ToArray());
+                    var recent = Turns.ToArray();
+                    Turns.Clear();
+                    foreach (var turn in recent) combined.Add(turn);
+                    thread!["turns"] = combined;
+                    Changed?.Invoke(View());
+                }
+                summaries = Turns.Reverse().Where(NeedsItems)
+                    .Select(t => Text(t?["id"])).Where(key => key.Length > 0).ToArray();
+            }
+            turns.Clear();
+            await HydrateItemsAsync(summaries, ct);
+            ConnectionDiagnostics.Record("codex", historyWarning is null ? "history-ready" : "history-partial",
+                connection.TraceId, started, count: summaries.Length);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            ConnectionDiagnostics.Record("codex", "history-partial", connection.TraceId, started, ex);
+            lock (gate)
+            {
+                if (ct.IsCancellationRequested) return;
+                historyWarning = "部分历史暂未加载，实时会话仍可使用。";
+                Changed?.Invoke(View());
             }
         }
-        catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException)
+    }
+
+    private async Task HydrateItemsAsync(string[] summaries, CancellationToken ct)
+    {
+        if (summaries.Length == 0) return;
+        var completedHistory = new Dictionary<string, List<ChatEntry>>(StringComparer.Ordinal);
+        foreach (string turnId in summaries)
         {
+            await WaitForObserverAsync(ct);
+            JsonArray items;
+            try { items = await CodexLiveHistory.ReadItemsAsync(connection, threadId, turnId, ct); }
+            catch (CodexAppServerRequestException ex) when (ex.MethodNotFound)
+            {
+                lock (gate) historyWarning = "当前 Codex 仅支持历史摘要。";
+                break;
+            }
+            catch (CodexHistoryPageTooLargeException ex)
+            {
+                // A single unsplittable item still has its readable turn summary.
+                ConnectionDiagnostics.Record("codex", "history-item-skipped", connection.TraceId, error: ex);
+                lock (gate) historyWarning = "部分超大历史项未完整加载，实时会话仍可使用。";
+                continue;
+            }
+            catch (Exception ex) when (ex is IOException or TimeoutException)
+            {
+                // Preserve all the pages already read even when a later item fails.
+                ConnectionDiagnostics.Record("codex", "history-items-partial", connection.TraceId, error: ex);
+                lock (gate) historyWarning = "部分历史仅显示摘要，实时会话仍可使用。";
+                break;
+            }
+            if (items.Count == 0) continue;
             lock (gate)
             {
-                if (!ct.IsCancellationRequested && View() is { StatusDetail: null } current)
-                    Changed?.Invoke(current with { StatusDetail = "较早历史暂时无法读取，请重新连接后再试。" });
+                if (Turns.LastOrDefault() is JsonObject latest && Text(latest["id"]) == turnId)
+                {
+                    // Deltas and steering received while paging take precedence over
+                    // their stored copies. Never restore a turn's old status or id.
+                    var merged = new JsonObject { ["itemsView"] = "summary", ["items"] = latest["items"]?.DeepClone() };
+                    MergeTurnItems(merged, items);
+                    latest["items"] = merged["items"]?.DeepClone();
+                    Changed?.Invoke(View());
+                    continue;
+                }
+                // A partial detail page must not erase user text or the final
+                // answer that was already present in a completed turn's summary.
+                if (FindTurn(turnId)?["items"] is JsonArray { Count: > 0 } summary)
+                {
+                    var ids = items.Select(i => Text(i?["id"])).ToHashSet(StringComparer.Ordinal);
+                    foreach (var item in summary.OfType<JsonObject>())
+                    {
+                        if (ids.Contains(Text(item["id"])) || CodexLiveHistory.Compact(item) is not { } missing) continue;
+                        if (Text(item["type"]) == "userMessage") items.Insert(0, missing);
+                        else items.Add(missing);
+                    }
+                }
             }
+            var history = new JsonObject { ["turns"] = new JsonArray(new JsonObject { ["items"] = items }) };
+            var entries = CodexDesktopAdapter.ToView(history).Messages.Select(OperationSummary.ForTransport).ToList();
+            if (entries.Count > 0) completedHistory[turnId] = entries;
+        }
+        lock (gate)
+        {
+            ct.ThrowIfCancellationRequested();
+            foreach (var (turn, messages) in completedHistory) projectedHistory[turn] = messages;
+            if (completedHistory.Count > 0 || historyWarning is not null) Changed?.Invoke(View());
         }
     }
 
@@ -120,7 +228,7 @@ internal sealed class CodexLiveSession : IAsyncDisposable
     private SessionView View()
     {
         if (thread is null) throw new IOException("请先打开 Codex 会话。");
-        var projected = CodexDesktopAdapter.ToView(thread);
+        var projected = CodexDesktopAdapter.ToView(thread, projectedHistory);
         var latest = Turns.LastOrDefault();
         string runtime = Text(thread["status"]?["type"]);
         string status = ActiveTurn is not null || runtime == "active" ? "active"
@@ -142,7 +250,7 @@ internal sealed class CodexLiveSession : IAsyncDisposable
             TurnId = ActiveTurnId is { Length: > 0 } activeId ? activeId : null,
             CanSend = !waitingForTurn && (status != "active" || ActiveTurnId.Length > 0) && thread["canAcceptDirectInput"]?.GetValue<bool>() != false,
             CanStop = ActiveTurnId.Length > 0, CanSteer = true, CanConfigure = true,
-            Prompts = prompts, StatusDetail = detail.Length == 0 ? null : detail
+            Prompts = prompts, StatusDetail = detail.Length == 0 ? historyWarning : detail
         };
     }
 
@@ -248,13 +356,19 @@ internal sealed class CodexLiveSession : IAsyncDisposable
             case "item/completed":
                 if (args["item"] is not JsonObject item || FindTurn(Text(args["turnId"]))?["items"] is not JsonArray items) return false;
                 var existingItem = items.FirstOrDefault(i => Text(i?["id"]) == Text(item["id"]));
-                if (existingItem is null) items.Add(item.DeepClone());
-                else if (method == "item/completed") items[items.IndexOf(existingItem)] = item.DeepClone();
+                // Controllers only receive operation summaries. Do not retain or
+                // repeatedly serialize a tool's entire output during streaming.
+                var stored = CodexLiveHistory.Compact(item);
+                if (stored is null) return false;
+                if (existingItem is null) items.Add(stored);
+                else if (method == "item/completed") items[items.IndexOf(existingItem)] = stored;
                 return true;
             case "item/agentMessage/delta":
                 return !bootstrap && ApplyDelta(args, "agentMessage", "text");
             case "item/commandExecution/outputDelta":
-                return !bootstrap && ApplyDelta(args, "commandExecution", "aggregatedOutput");
+                if (bootstrap || retryingTurn != Text(args["turnId"])) return false;
+                retryingTurn = null;
+                return true;
             case "error":
                 if (FindTurn(Text(args["turnId"])) is not JsonObject failed || Text(failed["status"]) != "inProgress") return false;
                 retryingTurn = args["willRetry"] is JsonValue flag && flag.TryGetValue<bool>(out var retry) && retry

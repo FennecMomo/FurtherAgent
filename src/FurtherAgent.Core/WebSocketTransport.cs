@@ -31,13 +31,20 @@ public sealed class WebSocketTransport(WebSocket socket) : IConnectionTransport
     public async Task WriteAsync(JsonNode message, CancellationToken ct)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(message, Json.Options);
-        if (bytes.Length > Frames.MaxBytes) throw new IOException("中继消息超过允许长度。");
+        if (bytes.Length > Frames.MaxBytes) throw new FrameTooLargeException();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         // Legacy history responses can be large; a fixed short write budget cuts off
         // slow but progressing transfers. Keep ordinary RPCs bounded and honor caller cancellation.
         timeout.CancelAfter(TimeSpan.FromSeconds(bytes.Length <= 128 * 1024 ? 15 : Math.Min(120, 15 + bytes.Length / 8192d)));
         await writes.WaitAsync(timeout.Token);
         try { await socket.SendAsync(bytes.AsMemory(), WebSocketMessageType.Text, true, timeout.Token); Interlocked.Add(ref sentBytes, bytes.Length); }
+        catch (Exception ex) when (ex is WebSocketException or IOException or OperationCanceledException)
+        {
+            // Only a failed physical send can leave a partial frame on the wire.
+            ConnectionDiagnostics.Record("websocket", "send-aborted", error: ex, bytes: bytes.Length);
+            socket.Abort();
+            throw;
+        }
         finally { writes.Release(); }
     }
     public void Abort() => socket.Abort();

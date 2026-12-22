@@ -9,9 +9,11 @@ public sealed class ConnectionHeartbeat(RegistryClient registry, RemoteDevice re
 {
     private readonly CancellationTokenSource stop = new();
     private Task? loop;
+    private long relayUnavailable;
     private HeartbeatState relay = new("检测中"), host = new("检测中");
     public HeartbeatState Relay => Volatile.Read(ref relay);
-    public HeartbeatState Host => Volatile.Read(ref host);
+    public HeartbeatState Host => remote.CheckingAgain && remote.IsConnected
+        ? Volatile.Read(ref host) with { State = "心跳延迟，正在复查" } : Volatile.Read(ref host);
     public void Start() => loop ??= Task.Run(() => Task.WhenAll(RunAsync(CheckRelay), RunAsync(CheckHost)));
     private async Task RunAsync(Func<Task> check)
     {
@@ -42,8 +44,24 @@ public sealed class ConnectionHeartbeat(RegistryClient registry, RemoteDevice re
         {
             await registry.CheckHealthAsync(timeout.Token);
             Volatile.Write(ref relay, new("在线", DateTimeOffset.UtcNow, watch.ElapsedMilliseconds));
+            if (relayUnavailable != 0)
+            {
+                ConnectionDiagnostics.Record("relay-health", "recovered", remote.TraceId, relayUnavailable);
+                relayUnavailable = 0;
+            }
         }
-        catch { Volatile.Write(ref relay, previous with { State = "不可达 / 超时" }); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            // A failed HTTP health request is independent of the live WSS
+            // connection. Trace the transition without touching that socket.
+            if (relayUnavailable == 0)
+            {
+                relayUnavailable = Environment.TickCount64;
+                ConnectionDiagnostics.Record("relay-health", "check-failed", remote.TraceId, error: ex);
+            }
+            Volatile.Write(ref relay, previous with { State = "不可达 / 超时" });
+        }
     }
     private async Task CheckHost()
     {

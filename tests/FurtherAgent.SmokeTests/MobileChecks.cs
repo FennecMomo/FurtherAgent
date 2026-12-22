@@ -90,13 +90,14 @@ internal static class MobileChecks
         await mobile.ResumeAsync();
         check(mobile.SendUncertain && adapter.Sends == 2, "foreground resume never replays an uncertain submission");
         var transport = (RemoteDevice)typeof(MobileSession).GetField("remote", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(mobile)!;
-        int attachedBeforeDisconnect = adapter.Attaches;
+        int attachedBeforeDisconnect = adapter.Attaches, listedBeforeDisconnect = adapter.Lists;
         await transport.Peer.DisposeAsync();
         await mobile.ResumeAsync();
         for (int i = 0; i < 100 && (!mobile.Connected || adapter.Attaches == attachedBeforeDisconnect); i++) await Task.Delay(100);
         check(mobile.Connected && mobile.View?.Id == "one" && adapter.Attaches > attachedBeforeDisconnect
             && mobile.SendUncertain && adapter.Sends == 2,
             "foreground resume recovers a broken relay connection and original session without replaying uncertain send");
+        check(adapter.Lists == listedBeforeDisconnect, "mobile reconnect skips a full catalog read for a known session");
         check(mobile.View!.Messages.Any(m => m.Operations is not null), "reconnected mobile renegotiates grouped operation history");
         await mobile.RefreshAsync();
         try { await mobile.SendAsync("no replay", []); } catch { }
@@ -136,7 +137,7 @@ internal static class MobileChecks
     {
         private string selected = "one";
         private string last = "initial";
-        public int Sends, Stops, Decisions, Archives, Attaches, Creates;
+        public int Sends, Stops, Decisions, Archives, Attaches, Creates, Lists;
         public bool FailAfterAccept, FailFirstCreatedAttach;
         public bool HoldNextAttach;
         public TaskCompletionSource Attaching = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -144,7 +145,11 @@ internal static class MobileChecks
         public AgentInfo Info => new("mobile-test", "Mobile test", true, "isolated fixture", true, true, CanArchive: true);
         public event Action<SessionView>? Changed;
         public event Action<string>? Faulted { add { } remove { } }
-        public Task<IReadOnlyList<SessionInfo>> ListAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<SessionInfo>>([new("one", "One", ""), new("locked", "Locked", "")]);
+        public Task<IReadOnlyList<SessionInfo>> ListAsync(CancellationToken ct)
+        {
+            Lists++;
+            return Task.FromResult<IReadOnlyList<SessionInfo>>([new("one", "One", ""), new("locked", "Locked", "")]);
+        }
         private SessionView View(string id, string text) => new(id, id, "", "active", "run", [new("工具", "fixture tool", "fixture detail"), new("assistant", text)], [new("approve", "hermes/approval", "Test", "", null)], CanStop: true);
         public void Emit(string id, string text) => Changed?.Invoke(View(id, text));
         public async Task<SessionView> AttachAsync(string id, CancellationToken ct)

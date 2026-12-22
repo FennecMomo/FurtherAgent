@@ -23,6 +23,7 @@ internal static class CodexHistoryChecks
     }
     public static async Task Run(Action<bool, string> check)
     {
+        StreamingPages(check);
         var items = new JsonArray();
         for (int i = 0; i < 650; i++)
             items.Add(new JsonObject { ["type"] = "agentMessage", ["text"] = $"{i:D4}:" + new string('鲸', 12000) });
@@ -84,6 +85,37 @@ internal static class CodexHistoryChecks
         rejected = false;
         try { await Frames.ReadDesktopAsync(shortFrame, default); } catch (IOException) { rejected = true; }
         check(rejected, "truncated desktop frame fails without hanging");
+    }
+
+    private static void StreamingPages(Action<bool, string> check)
+    {
+        var rows = Enumerable.Range(0, 32).Select(i => new ChatEntry("Codex", $"line {i}")).ToList();
+        var stream = new SessionView("live", "", "", "active", "turn", rows, []);
+        var latest = HistoryPaging.Latest(stream, true, true);
+        var cursor = latest.History!;
+        var longer = stream with { Messages = [.. rows.Take(31), new("Codex", "line 31 continued")] };
+        var now = HistoryPaging.Latest(longer, true, true);
+        var page = HistoryPaging.Page(longer, cursor.Start, cursor.Revision, true, true);
+        var reader = new ConversationHistory();
+        reader.Accept(latest);
+        reader.Accept(now);
+        check(now.History == cursor && page.Revision == cursor.Revision && reader.Prepend(page).Messages.Count == 16 &&
+            reader.ShowLatest()!.Messages.Last().Text == "line 31 continued",
+            "a streaming reply does not invalidate earlier pages or hide the latest output");
+        var tools = stream with { Messages = [.. rows, new("工具", "operation")] };
+        var more = tools with { Messages = [.. tools.Messages, new("工具", "next")] };
+        var toolCursor = HistoryPaging.Latest(tools, true, true).History!;
+        check(HistoryPaging.Latest(more, true, true).History == toolCursor &&
+            HistoryPaging.Page(more, toolCursor.Start, toolCursor.Revision, true, true).End == toolCursor.Start,
+            "growing the final operation group preserves its earlier page cursor");
+        bool Rejected(SessionView source, int end)
+        {
+            try { HistoryPaging.Page(source, end, cursor.Revision, true, true); return false; }
+            catch (IOException) { return true; }
+        }
+        check(Rejected(stream, rows.Count) && Rejected(tools, cursor.Start) &&
+            Rejected(stream with { Messages = [new("Codex", "rewritten"), .. rows.Skip(1)] }, cursor.Start),
+            "a live cursor cannot serve the mutable tail, a shifted window or a rewritten earlier row");
     }
 
     private static async Task RunStateStreamChecks(JsonObject modern, Action<bool, string> check)

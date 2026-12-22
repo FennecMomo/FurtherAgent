@@ -29,6 +29,10 @@ internal static class TextDeltaRecoveryChecks
                 catch { if (i >= 40) throw; await Task.Delay(100); }
             }
             var state = new StreamingState();
+            using var files = new FileTransferStore(Path.Combine(fixture, "files"));
+            string outbox = files.List("text-stream").Outbox;
+            for (int i = 0; i < 64; i++)
+                File.WriteAllText(Path.Combine(outbox, $"file-index-{i:D3}.txt"), "fixture");
             await using var host = new DeviceHost(registry, () => new StreamingAdapter(state), Path.Combine(fixture, "files"), enableLan: false);
             await host.StartAsync("Text delta recovery smoke");
             await using var gateway = new DisconnectGateway(port);
@@ -66,12 +70,17 @@ internal static class TextDeltaRecoveryChecks
             state.Publish(growing);
             await Until(() => Text(Volatile.Read(ref desktopView)) == growing && Text(mobile.View) == growing);
             long appendBytes = desktop.ReceivedBytes - receivedBefore;
-            check(appendBytes < 4096, "negotiated v2 sends a small append instead of repeating the long reply");
+            check(appendBytes < 4096 && desktopView?.OutputFiles?.Count == 64 && mobile.View?.OutputFiles?.Count == 64,
+                "negotiated v3 retains all files on desktop and mobile without resending the unchanged index");
             check(Text(Volatile.Read(ref desktopView)) == growing && Text(mobile.View) == growing,
                 "desktop RemoteDevice and MobileSession reconstruct identical streaming text");
 
             await CheckLegacyClientAsync(registry, host.Lease.Code, state, check);
             await Until(() => Text(Volatile.Read(ref desktopView)) == state.Text && Text(mobile.View) == state.Text);
+            File.WriteAllText(Path.Combine(outbox, "changed.txt"), "fixture");
+            state.Publish(state.Text + " index changed");
+            await Until(() => Volatile.Read(ref desktopView)?.OutputFiles?.Count == 65 && mobile.View?.OutputFiles?.Count == 65);
+            check(desktopView!.OutputFiles!.SequenceEqual(mobile.View!.OutputFiles!), "a file list change replaces the index on both subscribers");
 
             var previousPeer = desktop.Peer;
             int disconnects = 0;
@@ -82,7 +91,8 @@ internal static class TextDeltaRecoveryChecks
             state.Publish(gap);
             await Until(() => desktop.ReconnectCount > 0 && desktop.Peer != previousPeer &&
                 Text(Volatile.Read(ref desktopView)) == gap && mobile.Connected && Text(mobile.View) == gap, 40);
-            check(desktopRecoveryError is null && Text(Volatile.Read(ref desktopView)) == gap && Text(mobile.View) == gap,
+            check(desktopRecoveryError is null && Text(Volatile.Read(ref desktopView)) == gap && Text(mobile.View) == gap &&
+                desktopView?.OutputFiles?.Count == 65 && mobile.View?.OutputFiles?.Count == 65,
                 "reconnection restores the complete reply including text generated while disconnected");
             string resumed = gap + " resumed append";
             state.Publish(resumed);
@@ -131,6 +141,15 @@ internal static class TextDeltaRecoveryChecks
         await Until(() => Text(Volatile.Read(ref observed)) == second);
         check(negotiation?["version"]?.GetValue<int>() == 1 && !appendSeen && transport.ReceivedBytes - before > 30000,
             "v1 clients negotiate legacy whole-message updates on the new host");
+        negotiation = await peer.CallAsync("session-sync", new { version = 2 });
+        string v2 = second + " v2 baseline";
+        state.Publish(v2);
+        await Until(() => Text(Volatile.Read(ref observed)) == v2);
+        before = transport.ReceivedBytes;
+        state.Publish(v2 + " v2 suffix");
+        await Until(() => Text(Volatile.Read(ref observed)) == state.Text);
+        check(negotiation?["version"]?.GetValue<int>() == 2 && appendSeen && transport.ReceivedBytes - before > 4096 &&
+            observed?.OutputFiles?.Count == 64, "a v2 peer still receives the file index alongside every text delta");
     }
 
     private static string? Text(SessionView? view) => view?.Messages.LastOrDefault()?.Text;

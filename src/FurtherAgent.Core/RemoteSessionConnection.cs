@@ -72,16 +72,19 @@ public sealed class RemoteSessionConnection(RemoteDevice owner, RegistryClient r
                         throw new IOException("设备连接已更新，正在恢复会话通道。");
                     }
                     opened = new RpcPeer(channel) { IsDirectRoute = physical.IsDirectRoute };
-                    var sync = new SessionSyncDecoder();
+                    var sync = new SessionUpdateReader(opened);
                     var observed = opened;
                     opened.Notification += (method, args) =>
                     {
                         if (Volatile.Read(ref peer) != observed || !IsNetworkConnected || owner.Peer != physical) return;
-                        if (method == "session-update") Notification?.Invoke("session", Json.Node(sync.Apply(Json.Read<SessionUpdate>(args))));
+                        if (method == "session-update")
+                        {
+                            if (sync.Read(args) is { } view) Notification?.Invoke("session", Json.Node(view));
+                        }
                         else Notification?.Invoke(method, args);
                     };
                     opened.Start();
-                    await opened.CallAsync("session-sync", new { version = 2 }, lifetime.Token);
+                    await opened.CallAsync("session-sync", new { version = SessionSyncEncoder.ProtocolVersion }, lifetime.Token);
                     if (!owner.IsConnected || owner.Peer != physical) throw new IOException("设备连接已更新，正在恢复会话通道。");
                     Volatile.Write(ref peer, opened);
                     attempt = 0;

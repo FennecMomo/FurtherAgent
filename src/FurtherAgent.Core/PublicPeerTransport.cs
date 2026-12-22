@@ -182,7 +182,7 @@ internal sealed class PublicPeerTransport : IConnectionTransport
     public async Task WriteAsync(JsonNode message, CancellationToken ct)
     {
         byte[] payload = JsonSerializer.SerializeToUtf8Bytes(message, Json.Options);
-        if (payload.Length > Frames.MaxBytes) throw new IOException("公网直连消息超过 32 MiB。");
+        if (payload.Length > Frames.MaxBytes) throw new FrameTooLargeException();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(Math.Min(120, 15 + payload.Length / 8192d)));
         var token = timeout.Token;

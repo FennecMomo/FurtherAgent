@@ -34,6 +34,13 @@ internal static class SessionSyncChecks
         try { decoder.Apply(new(99,88,0,view)); } catch(IOException) { rejected=true; }
         check(rejected,"out-of-order delta fails instead of corrupting conversation");
         check(new SessionSyncDecoder().Apply(new SessionSyncEncoder().Encode(view)!).Id=="two","reconnection begins with independent full baseline");
+        var grouped = new SessionSyncEncoder(true);
+        ChatEntry Group(string operation) => new("工具", "操作记录", Operations: [new("工具", operation)]);
+        grouped.Encode(view with { Messages = [Group("执行终端命令"), new("assistant", "one")] });
+        var diff = grouped.Encode(view with { Messages = [Group("执行终端命令"), new("assistant", "two")] });
+        check(diff?.Keep == 1 && diff.View.Messages.Count == 1, "unchanged regrouped operations stay out of streaming updates");
+        check(grouped.Encode(view with { Messages = [Group("修改文件"), new("assistant", "two")] })?.Keep == 0,
+            "a changed operation still invalidates the group prefix");
         Console.WriteLine($"Payload comparison: full={fullBytes:N0} bytes; delta={deltaBytes:N0} bytes (50 changes, excluding initial snapshot)");
     }
 
@@ -110,6 +117,31 @@ internal static class SessionSyncChecks
         try { reconnectDecoder.Apply(Wire(valid with { Append = valid.Append! with { Length = valid.Append!.Length + 1 } })); }
         catch (IOException) { rejected = true; }
         check(rejected && Equal(reconnectDecoder.Apply(Wire(valid)), view), "malformed suffix length is rejected without advancing the decoder baseline");
+        var index = new SessionSyncEncoder();
+        index.ResetBaseline(useTextDeltas: true, useFileDeltas: true);
+        var receiver = new SessionSyncDecoder();
+        var files = new List<RemoteFile> { new("outbox/a.txt", "a.txt", 7, Version: "original") };
+        var withFile = view with { OutputFiles = files };
+        var first = Wire(index.Encode(withFile)!);
+        receiver.Apply(first);
+        var step = withFile with { StatusDetail = "running", OutputFiles = [.. files] };
+        var reuse = Wire(index.Encode(step)!);
+        check(reuse.ReuseOutputFiles && reuse.View.OutputFiles is null && Equal(receiver.Apply(reuse), step),
+            "v3 file reuse is explicit and restores the exact metadata from the same session");
+        files[0] = files[0] with { Version = "replaced" };
+        var replacement = Wire(index.Encode(withFile)!);
+        check(!replacement.ReuseOutputFiles && Equal(receiver.Apply(replacement), withFile),
+            "replacing a file under the same name and length invalidates the shared file index");
+        var cleared = Wire(index.Encode(withFile with { OutputFiles = [] })!);
+        check(!cleared.ReuseOutputFiles && receiver.Apply(cleared).OutputFiles is { Count: 0 },
+            "an empty file list removes the last output instead of inheriting it");
+        index.ResetBaseline();
+        var reset = Wire(index.Encode(withFile)!);
+        bool refused = false;
+        try { receiver.Apply(reset with { ReuseOutputFiles = true, View = reset.View with { OutputFiles = null } }); }
+        catch (IOException) { refused = true; }
+        check(refused && reset.BaseRevision == 0 && !reset.ReuseOutputFiles && Equal(receiver.Apply(reset), withFile),
+            "a fresh baseline cannot reuse an old selection's files");
         Console.WriteLine($"Long reply payload: legacy={legacyBytes:N0} bytes; text delta={textBytes:N0} bytes; reduction={1d - (double)textBytes / legacyBytes:P1} (30 updates after baseline)");
     }
 
