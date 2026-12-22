@@ -16,6 +16,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     private static IReadOnlyList<SessionInfo> Sorted(JsonNode? node) => Json.Read<SessionInfo[]>(node).OrderByDescending(s => s.SortTime).ThenBy(s => s.Id).ToArray();
     private void Accept(SessionView incoming, bool reset = false)
     {
+        incoming = CodexDirectInput.Normalize(Agent, incoming);
         var previous = latest;
         if (incoming.Id != View?.Id || incoming.CanConfigure != View?.CanConfigure || incoming.CanSteer != View?.CanSteer ||
             incoming.Model is { } model && Settings is { } settings && settings.Model != model)
@@ -357,6 +358,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     public Task SendAsync(string text, IReadOnlyList<string> fileIds) => Run(async () =>
     {
         if (SendUncertain) throw new IOException("上次提交结果未知，请先核对远端历史，再解除发送保护。");
+        if (CodexDirectInput.Unavailable(Agent, View)) throw new IOException(CodexDirectInput.Required);
         if (View is not { CanSend: true } view) throw new IOException("当前会话暂不可发送。");
         if (string.IsNullOrWhiteSpace(text) && fileIds.Count == 0) throw new ArgumentException("请输入内容或添加文件。");
         if (text.Length > 100000) throw new ArgumentException("消息过长。");
@@ -371,7 +373,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
                 string.IsNullOrWhiteSpace(text) ? "请查看所附文件。" : text, fileIds, responseTimeout: TimeSpan.FromMinutes(3));
             else
                 await peer.CallAsync("send", new { session = view.Id, text }, responseTimeout: TimeSpan.FromMinutes(3));
-            Status = view.CanSteer == false ? "消息已进入远端队列" : "已收到提交确认 · 等待 Agent 输出";
+            Status = "已收到提交确认 · 等待 Agent 输出";
         }
         catch
         {

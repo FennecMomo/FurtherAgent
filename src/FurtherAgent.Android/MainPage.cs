@@ -284,7 +284,8 @@ public sealed partial class MainPage : ContentPage
         title.Text = session.View?.Title ?? (preview ? "离线预览" : session.Connected ? "选择会话" : "FurtherAgent");
         if (App.Lite) title.Text = session.View is { } current ? LiteTitle(current.Cwd) : "FurtherAgent Lite";
         if (!recognizingSpeech)
-            status.Text = transferStatus ?? (session.Status + (backgroundServiceError is null ? "" : " · " + backgroundServiceError));
+            status.Text = transferStatus ?? (CodexDirectInput.Unavailable(session.Agent, session.View)
+                ? CodexDirectInput.Required : session.Status + (backgroundServiceError is null ? "" : " · " + backgroundServiceError));
         deviceButton.Text = session.HasConnection ? $"{connectionNames.GetValueOrDefault(activeConnection ?? "", session.DeviceName)} ▾" : "连接设备 ▾";
         if (drawerLayer?.IsVisible == true) RenderDrawer();
         RefreshButtons(); UpdateEmptyChat(); QueueRender();
@@ -301,7 +302,7 @@ public sealed partial class MainPage : ContentPage
         SemanticProperties.SetDescription(voice, "按住说话，松手停止，文字保留，下拉放弃");
         composer.Placeholder = session.View is not null && !preview ? "继续这个会话…" : "连接设备后，在这里发送消息…";
         send.IsEnabled = ready && (session.SendUncertain || view!.CanSend && hasDraft);
-        Ui.SetAction(send, session.SendUncertain ? "核对" : session.Busy ? "等待…" : view?.CanSteer == false ? "排队发送"
+        Ui.SetAction(send, session.SendUncertain ? "核对" : session.Busy ? "等待…"
             : view is { CanSteer: true, Status: "active" or "running" } ? "追加指令" : "发送 ↑", true);
         stop.IsEnabled = ready && session.View!.CanStop == true;
         files.IsEnabled = downloadCancel is not null || uploadCancel is not null || ready && session.Agent?.CanFiles == true;
@@ -314,8 +315,8 @@ public sealed partial class MainPage : ContentPage
         bool hasQuestion = session.View?.Prompts.Any(p => p.Kind is "item/tool/requestUserInput" or CodexQuestions.AsyncKind) == true;
         Ui.SetAction(prompts, session.View?.Prompts.Count > 0 ? $"{(hasQuestion ? "回答问题" : "确认")} {session.View.Prompts.Count}" : "待确认", hasQuestion);
         conversations.IsEnabled = !session.Busy && !interactionBusy;
-        stop.IsVisible = session.View?.CanStop == true && !session.SendUncertain;
-        send.IsVisible = !stop.IsVisible || (hasDraft && session.View?.CanSend == true);
+        stop.IsVisible = session.View?.CanStop == true;
+        send.IsVisible = session.SendUncertain || !stop.IsVisible || (hasDraft && session.View?.CanSend == true);
         prompts.IsVisible = session.View?.Prompts.Count > 0;
         prompts.ImageSource = null;
         prompts.Text = $"{(hasQuestion ? "待回答" : "待确认")} {session.View?.Prompts.Count}  ›";

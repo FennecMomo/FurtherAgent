@@ -9,4 +9,8 @@
   <ItemGroup><ProjectReference Include="../FurtherAgent.Core/FurtherAgent.Core.csproj" /></ItemGroup>
   <ItemGroup><Using Remove="System.Windows.Forms"/><Using Remove="System.Drawing"/></ItemGroup>
   <ItemGroup><Resource Include="Assets/FurtherAgent.ico" /><Resource Include="Assets/FurtherAgent.png" /></ItemGroup>
+  <ItemGroup>
+    <None Include="../../scripts/Start-CodexSharedDesktop.ps1" Link="Start-CodexSharedDesktop.ps1"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

@@ -15,15 +15,14 @@ internal static class CodexQueueChecks
             "thread/read" => SavedThread(),
             "thread/turns/list" => TurnPage(SavedTurn()),
             "thread/queue/list" => Json.Node(new { data = new[] { QueuedSubmission(MessageId) } }),
-            "thread/queue/add" => Json.Node(new { queuedSubmission = QueuedSubmission(MessageId) }),
             _ => throw new InvalidOperationException("Unexpected Codex method: " + method)
         });
         var initial = await CodexQueuedSession.ReadInitialAsync(bridge, ThreadId, default);
         var attached = initial.View;
         check(attached.Id == ThreadId && attached.Title == "Saved Codex thread" &&
-            attached.Messages.Single().Text == "原会话中的回复" && attached.CanSend,
-            "Codex queue support enables text input while preserving the selected thread and history");
-        check(attached.Status == "queued" && attached.PendingMessages == 1 && attached.CanStop == false && attached.TurnId is null &&
+            attached.Messages.Single().Text == "原会话中的回复" && !attached.CanSend && attached.CanSteer == false && attached.CanConfigure == false,
+            "stored history never grants input or model changes through the Codex queue");
+        check(attached.Status == "idle" && attached.PendingMessages == 1 && attached.CanStop == false && attached.TurnId is null &&
             attached.Prompts.Count == 0,
             "Codex queue view reports pending input without a live turn or approval controls");
         check(bridge.Calls.Count == 3 &&
@@ -33,14 +32,11 @@ internal static class CodexQueueChecks
             bridge.Calls.All(call => call.Parameters["threadId"]?.ToString() == ThreadId),
             "Codex queue attachment reads a bounded first page for the selected thread without resuming it");
 
-        bridge.Calls.Clear();
-        await CodexQueuedSession.EnqueueAsync(bridge, ThreadId, Message, MessageId, default);
-        var request = bridge.Calls.Single();
-        check(request.Method == "thread/queue/add" && request.Parameters["threadId"]?.ToString() == ThreadId &&
-            request.Parameters["clientUserMessageId"]?.ToString() == MessageId &&
-            request.Parameters["input"] is JsonArray { Count: 1 } input &&
-            input[0]?["type"]?.ToString() == "text" && input[0]?["text"]?.ToString() == Message,
-            "Codex submission queues exact text and unique ID in the selected thread exactly once");
+        var legacy = CodexDirectInput.Normalize(new AgentInfo("codex", "fixture", true, ""),
+            attached with { CanSend = true, Status = "codexStatePending", CanConfigure = true });
+        check(!legacy.CanSend && legacy.CanConfigure == false && legacy.Status == "readOnly" &&
+            !CodexDirectInput.Unavailable(new AgentInfo("antigravity", "fixture", true, ""), attached),
+            "a legacy queue host cannot send through a new controller and other adapters retain their capabilities");
 
         var older = new Metadata(method => method switch
         {
@@ -49,22 +45,12 @@ internal static class CodexQueueChecks
             _ => throw new InvalidOperationException("Unexpected Codex method: " + method)
         });
         var readOnly = await CodexQueuedSession.ReadAsync(older, ThreadId, default);
-        check(readOnly.Id == ThreadId && readOnly.Status == "readOnly" && !readOnly.CanSend &&
+        check(readOnly.Id == ThreadId && readOnly.Status == "idle" && !readOnly.CanSend &&
             readOnly.CanStop == false && readOnly.Messages.Single().Text == "原会话中的回复" &&
             older.Calls.Any(call => call.Method == "thread/read" && call.Parameters["includeTurns"]?.GetValue<bool>() == true),
             "legacy Codex without native paging and queue falls back to the original full read-only history");
 
-        var wrongReceipt = new Metadata(method => method == "thread/queue/add"
-            ? Json.Node(new { queuedSubmission = QueuedSubmission(Guid.NewGuid().ToString("D")) })
-            : throw new InvalidOperationException("Unexpected Codex method: " + method));
-        bool rejected = false;
-        try { await CodexQueuedSession.EnqueueAsync(wrongReceipt, ThreadId, Message, MessageId, default); }
-        catch (IOException) { rejected = true; }
-        check(rejected && wrongReceipt.Calls.Count == 1,
-            "a mismatched Codex queue receipt fails without issuing another add");
-
         await CheckCachedAttachAsync(initial, check);
-        await CheckSendDuringRefreshAsync(initial, check);
         await CheckSavedStateAsync(check);
         await CheckOlderExpansionAsync(check);
         await CheckWatchedTurnAfterLeaveAsync(initial, check);
@@ -96,69 +82,18 @@ internal static class CodexQueueChecks
 
         var cached = await Task.Run(() => session.AttachCached(deadline.Token)).WaitAsync(deadline.Token);
         await entered.Task.WaitAsync(deadline.Token);
-        check(cached.Id == ThreadId && cached.Messages.Single().Text == "原会话中的回复" && cached.CanSend &&
+        check(cached.Id == ThreadId && cached.Messages.Single().Text == "原会话中的回复" && !cached.CanSend &&
             !refreshed.Task.IsCompleted,
-            "reopening Codex immediately returns the cached history and keeps sending enabled during blocked metadata refresh");
+            "reopening Codex immediately returns the cached history and keeps sending disabled during blocked metadata refresh");
         await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(() => session.AttachCached(deadline.Token))))
             .WaitAsync(deadline.Token);
 
         release.SetResult();
         var latest = await refreshed.Task.WaitAsync(deadline.Token);
-        check(latest.Id == ThreadId && latest.Messages.Single().Text == refreshedReply && latest.CanSend,
-            "Codex publishes refreshed history and send capability for the same thread");
+        check(latest.Id == ThreadId && latest.Messages.Single().Text == refreshedReply && !latest.CanSend,
+            "Codex publishes refreshed read-only history for the same thread");
         await Task.WhenAny(extraOpen.Task, Task.Delay(TimeSpan.FromMilliseconds(500), deadline.Token));
         check(Volatile.Read(ref opens) == 1, "repeated Codex attachments share a single outstanding metadata refresh");
-    }
-
-    private static async Task CheckSendDuringRefreshAsync(CodexQueuedSession.Initial initial, Action<bool, string> check)
-    {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
-        var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var allowRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var completed = new TaskCompletionSource<SessionCompletion>(TaskCreationOptions.RunContinuationsAsynchronously);
-        int opens = 0, notices = 0, sends = 0;
-        string? submissionId = null;
-        await using var session = new CodexQueuedSession(initial, async ct =>
-        {
-            int index = Interlocked.Increment(ref opens);
-            if (index == 1)
-            {
-                reading.TrySetResult();
-                await allowRead.Task.WaitAsync(ct);
-            }
-            if (index == 2)
-                return new Metadata((method, args) =>
-                {
-                    if (method != "thread/queue/add") throw new InvalidOperationException(method);
-                    Interlocked.Increment(ref sends);
-                    submissionId = args["clientUserMessageId"]!.GetValue<string>();
-                    return Json.Node(new { queuedSubmission = QueuedSubmission(submissionId) });
-                });
-            return new Metadata(method => method switch
-            {
-                "thread/read" => SavedThread(),
-                "thread/turns/list" => index == 1 ? TurnPage(SavedTurn("过时的读取")) :
-                    TurnPage(SavedTurn("快速完成", "fast-turn", submissionId), SavedTurn()),
-                "thread/queue/list" when index == 3 => throw new CodexAppServerRequestException(method, "queue busy", -32000),
-                "thread/queue/list" => Json.Node(new { data = Array.Empty<object>() }),
-                _ => throw new InvalidOperationException(method)
-            });
-        }, _ => { }, notice => { Interlocked.Increment(ref notices); completed.TrySetResult(notice); }, _ => { });
-
-        session.AttachCached(timeout.Token);
-        await reading.Task.WaitAsync(timeout.Token);
-        await session.SendAsync(Message, timeout.Token).WaitAsync(timeout.Token);
-        check(!allowRead.Task.IsCompleted && Volatile.Read(ref sends) == 1 && session.View.Status == "queued",
-            "native input can be acknowledged while an independent history refresh remains blocked");
-
-        allowRead.SetResult();
-        var notice = await completed.Task.WaitAsync(timeout.Token);
-        check(notice.TurnId == "fast-turn" && session.View.CanSend && session.View.Messages.Last().Text == "快速完成",
-            "a fast terminal turn publishes its persisted completion despite a transient queue error and no active sample");
-        session.AttachCached(timeout.Token);
-        await Task.Delay(TimeSpan.FromMilliseconds(650), timeout.Token);
-        check(Volatile.Read(ref notices) == 1 && session.View.Messages.Any(item => item.Text == "原会话中的回复"),
-            "reopening neither duplicates a completed-turn notice nor drops resident older history");
     }
 
     private static async Task CheckSavedStateAsync(Action<bool, string> check)
@@ -173,14 +108,45 @@ internal static class CodexQueueChecks
             _ => throw new InvalidOperationException(method)
         });
         var view = await CodexQueuedSession.ReadAsync(bridge, ThreadId, default);
-        check(view.Status == "codexStatePending" && view.CanSend && view.CanStop == false,
+        check(view.Status == "readOnly" && !view.CanSend && view.CanStop == false,
             "storage-only interruption without a terminal timestamp does not claim Codex has stopped");
+        var path = Path.Combine(Path.GetTempPath(), $"rollout-{Guid.NewGuid():N}.jsonl");
+        static string Event(string type, string turnId) => Json.Node(new { type = "event_msg",
+            payload = new { type, turn_id = turnId } }).ToJsonString() + "\n";
+        try
+        {
+            metadata["thread"]!["path"] = path;
+            await File.WriteAllTextAsync(path, Json.Node(new { type = "session_meta", payload = new { id = ThreadId } })
+                .ToJsonString() + "\n" + Event("task_started", "old-turn") + Event("task_complete", "another"));
+            view = await CodexQueuedSession.ReadAsync(bridge, ThreadId, default);
+            check(view.Status == "active" && !view.CanSend && view.CanStop == false,
+                "only the matching lifecycle event identifies a running turn from an unloaded reader");
+            await File.AppendAllTextAsync(path, Event("task_complete", "old-turn") + Event("task_started", "another") + "{");
+            view = await CodexQueuedSession.ReadAsync(bridge, ThreadId, default);
+            check(view.Status == "idle", "matching completion wins over an unrelated turn and a partial final line");
+            await File.WriteAllTextAsync(path, Json.Node(new { type = "session_meta", payload = new { id = "different" } })
+                .ToJsonString() + "\n" + Event("task_started", "old-turn"));
+            view = await CodexQueuedSession.ReadAsync(bridge, ThreadId, default);
+            check(view.Status == "readOnly", "a different session's history cannot supply lifecycle evidence");
+        }
+        finally
+        {
+            File.Delete(path);
+            metadata["thread"]!.AsObject().Remove("path");
+        }
         var turn = metadata["thread"]!["turns"]![0]!;
+        turn["status"] = "inProgress";
+        view = await CodexQueuedSession.ReadAsync(bridge, ThreadId, default);
+        check(view.Status == "active" && !view.CanSend && view.CanStop == false, "stored in-progress turn is active without claiming a live controller");
+        turn["items"]![0]!["phase"] = "final_answer";
+        turn["status"] = "interrupted";
+        view = await CodexQueuedSession.ReadAsync(bridge, ThreadId, default);
+        check(view.Status == "idle", "a final answer resolves ambiguous interrupted storage without waiting indefinitely");
         turn["status"] = "failed";
         turn["error"] = Json.Node(new { codexErrorInfo = "rateLimitExceeded", message = "fixture rate limited" });
         view = await CodexQueuedSession.ReadAsync(bridge, ThreadId, default);
-        check(view.Status == "error" && view.Prompts.Single().Id == "codex-recovery:old-turn",
-            "modern App Server turn IDs and rate-limit codes restore the manual continue action");
+        check(view.Status == "error" && view.Prompts.Count == 0,
+            "read-only failure never offers a recovery action that would enqueue input");
     }
 
     private static async Task CheckOlderExpansionAsync(Action<bool, string> check)
@@ -238,7 +204,7 @@ internal static class CodexQueueChecks
             }));
         }, snapshot =>
         {
-            if (snapshot.Status == "codexStatePending") detected.TrySetResult();
+            if (snapshot.Status == "readOnly") detected.TrySetResult();
         }, notice => completed.TrySetResult(notice));
 
         session.SetObserved(true);

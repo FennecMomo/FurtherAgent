@@ -1,10 +1,19 @@
 # 新版 Codex Desktop 的共享 App Server
 
-原生队列可以把输入交给普通方式启动的 Codex Desktop。需要实时回复、普通停止或原生审批时，Windows 上的 Codex Desktop 与 FurtherAgent 接入端需要连接同一个持有会话的 Codex App Server。
+主版需要连接正在执行原会话的 Codex 才能追加指令、停止任务和修改会话模型。新版 Windows 桌面可以与 FurtherAgent 接入端共用同一个本机 Codex App Server。已有可用实时管道的旧桌面可继续使用，旧管道仅支持空闲时修改模型。Lite 使用独立会话，无需这些设置。
 
 ## B 上首次启用
 
-等 Codex 桌面当前任务结束，从托盘退出 Codex Desktop 和 FurtherAgent。用同一个 Windows 用户运行脚本，将路径换成已更新的 FurtherAgent 可执行文件。
+1. 在运行 Codex 的电脑 B 上将 FurtherAgent 更新至 0.18.11 或更新版本。Windows 控制端也更新至 0.18.11 或更新版本，手机普通版更新至 0.14.12 或更新版本。
+2. 等原任务完成，从托盘退出普通方式启动的 Codex Desktop。FurtherAgent 可以保持运行。启动按钮不会关闭已有的 Codex 进程。
+3. 在 B 的 FurtherAgent 打开「设置 → 共享本机 Agent」，选择「Codex 桌面」，点「启动实时 Codex」。待桌面打开后开启共享。已在共享的设备可保留原连接。
+4. 在控制端重新打开原会话。空闲时点「发送」开始新一轮，执行中点「追加指令」将内容交给当前轮次。追加成功后会直接出现在对话中，模型在能接收指令时处理。需要终止当前任务时点「停止」，Mini 使用输入框旁的方形按钮。会话模型从后续轮次生效。
+
+从 0.18.11 起，只有历史和原生队列可用时，主版保留历史查看，按可获取的执行记录显示状态，禁止发送、停止和修改模型。无法确认执行情况时显示「只读历史」。FurtherAgent 不会将新消息转去排队，也不会清空或重发旧队列内容。连接旧接入端时同样需要在 B 上启用实时接口。
+
+## 用脚本启动
+
+如需同时启动两个程序，等任务完成后，从托盘退出 Codex Desktop 和 FurtherAgent。用同一个 Windows 用户运行以下脚本，将路径换成已更新的 FurtherAgent 可执行文件。
 
 ```powershell
 ./scripts/Start-CodexSharedDesktop.ps1 -FurtherAgentExecutable 'D:/FurtherAgent/Client/FurtherAgent.Client.exe'
@@ -18,7 +27,9 @@
 
 ## 重启和退回普通方式
 
-使用共享模式期间，从共享模式的启动脚本一起启动两端。脚本结束后共享 App Server 继续运行。需要重启或退回普通模式时，等当前任务全部结束，然后退出 FurtherAgent 和 Codex Desktop，再关掉脚本输出中对应的共享 App Server 进程。下次通过普通入口启动会继续使用原有接入方式。
+只重启 FurtherAgent 时，可以沿用原来的快捷方式。启动器在 `%LOCALAPPDATA%\FurtherAgent\CodexShared\desktop.json` 记录本机进程和端口。重新打开 Codex Desktop 时用「启动实时 Codex」或上述脚本，启动器会核对原服务进程、启动时间、用户会话、配置目录和回环端口，符合条件时复用原服务。
+
+退回普通方式前，等任务完成并退出两个应用，再关闭与启动记录一致的共享 App Server。通过普通入口启动的 Codex Desktop 如未提供实时管道，FurtherAgent 将只提供历史查看。
 
 已有经过认证的本机 WebSocket App Server 可以让 FurtherAgent 进程继承 `FURTHERAGENT_CODEX_APP_SERVER_WS_URL`。该服务需要令牌时，通过 `FURTHERAGENT_CODEX_APP_SERVER_TOKEN_FILE` 提供本机令牌文件。Codex Desktop 的普通本机 WebSocket 连接使用 `CODEX_APP_SERVER_WS_URL`，它与 FurtherAgent 应指向同一个服务。
 

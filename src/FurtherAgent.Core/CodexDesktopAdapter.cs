@@ -5,7 +5,7 @@ using System.Text.Json.Nodes;
 
 namespace FurtherAgent.Core;
 
-// Desktop IPC (v11/v13) or the native queue for versions without that pipe.
+// Live App Server or desktop IPC. Stored sessions without a live owner are read-only.
 // Never starts a second writer or edits Codex history/configuration directly.
 public sealed class CodexDesktopAdapter : IAgentAdapter
 {
@@ -40,7 +40,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     private CodexDesktopAdapter(string directory, CodexLiteCatalog catalog) : this(directory) => lite = catalog;
     public AgentInfo Info => lite is not null
         ? new("codex", "Codex Lite", true, "独立 CLI 会话", true, true, CanWorkspaces: true, DedicatedChat: true, CanReportFailures: true)
-        : new("codex", "Codex 桌面", true, "桌面实时接口与原生消息队列 · 支持远程工作空间和空会话", true, true, CanWorkspaces: true);
+        : new("codex", "Codex 桌面", true, "桌面实时接口 · 支持远程工作空间和空会话", true, true, CanWorkspaces: true);
     public event Action<SessionView>? Changed;
     public event Action<string>? Faulted;
     public event Action<SessionCompletion>? Completed;
@@ -129,7 +129,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         clientId = result["result"]!["clientId"]!.GetValue<string>();
     }
 
-    private static bool IsDesktopPipeMissing()
+    internal static bool IsDesktopPipeMissing()
     {
         if (!OperatingSystem.IsWindows()) return false;
         // Newer desktops do not always start this listener. A known-absent pipe can
@@ -143,9 +143,19 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         if (!Guid.TryParse(id, out _)) throw new ArgumentException("会话 ID 无效。");
         if (lite is not null && !lite.Sessions().Any(s => s.Id == id))
             throw new IOException("此对话已重置，请重新选择工作区。");
-        var endpoint = lite is null ? Environment.GetEnvironmentVariable("FURTHERAGENT_CODEX_APP_SERVER_WS_URL") : "stdio";
+        var endpoint = lite is null ? CodexSharedDesktop.Endpoint(home) : "stdio";
+        // A connected owner can outlive its desktop launcher. Never attach a
+        // second transport to a thread while the original connection is healthy.
+        if (live is not null && lite is null && sessionId == id)
+            return await live.AttachAsync(endpoint ?? "", ct);
         if (!string.IsNullOrWhiteSpace(endpoint))
         {
+            if (savedQueue is { } monitor)
+            {
+                savedQueue = null;
+                await monitor.DisposeAsync();
+                lock (gate) savedView = null;
+            }
             string? currentLogin = lite is null ? null : CodexLiteLogin.Prepare(home);
             if (live is not null && (sessionId != id || (loginId != currentLogin && live.ReadyForReset)))
             {
@@ -180,13 +190,9 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
             savedQueue = null;
             if (previous is not null) await previous.DisposeAsync();
             lock (gate) savedView = view;
-            if (seed.QueueSupported == false) CodexThreadActivation.Open(CodexThreadActivation.ThreadUrl(id));
-            if (seed.QueueSupported != false || seed.History.HasOlder)
-            {
-                var queue = new CodexQueuedSession(seed, OpenMetadataAsync, snapshot => Changed?.Invoke(snapshot), completion => Completed?.Invoke(completion));
-                savedQueue = queue;
-                queue.SetObserved(observed);
-            }
+            var queue = new CodexQueuedSession(seed, OpenMetadataAsync, snapshot => Changed?.Invoke(snapshot), completion => Completed?.Invoke(completion));
+            savedQueue = queue;
+            queue.SetObserved(observed);
             return view;
         }
         var disabled = savedQueue;
@@ -326,7 +332,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
             try { storedUsage = CodexSettingsCatalog.Usage(await server.CallAsync("account/rateLimits/read", new { }, ct)); }
             catch (Exception ex) when (!ct.IsCancellationRequested && ex is (IOException or OperationCanceledException)) { }
             return new(storedModel, storedProvider, stored.Mode ?? "default", catalog, false, false,
-                "会话设置由当前 Codex 桌面修改。", Text(info?["reasoningEffort"]), Usage: storedUsage);
+                "无法修改模型，请在接入端启用 Codex 实时共享。", Text(info?["reasoningEffort"]), Usage: storedUsage);
         }
         if (value is null) throw new IOException("请先打开会话。");
         string model = Text(value["latestCollaborationMode"]?["settings"]?["model"] ?? value["latestModel"]);
@@ -405,11 +411,6 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         if (string.IsNullOrWhiteSpace(text) || text.Length > 100000) throw new ArgumentException("消息不能为空或超过 100000 字符。");
         await RefreshLiteLoginAsync(ct);
         if (live is { } liveSession) { await liveSession.SendAsync(text, ct, questionReply); return; }
-        if (!questionReply && savedQueue is { } queue)
-        {
-            await queue.SendAsync(text, ct);
-            return;
-        }
         SessionView view;
         lock (gate) view = ToView(RequireLiveState());
         var request = CodexMessageSubmission.Build(view, text, questionReply);
@@ -430,13 +431,6 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     {
         if (requestId.StartsWith("codex-recovery:", StringComparison.Ordinal)) await RefreshLiteLoginAsync(ct);
         if (live is { } liveSession) { await liveSession.RespondAsync(requestId, decision, response, ct); return; }
-        if (savedQueue is { } queued && requestId.StartsWith("codex-recovery:", StringComparison.Ordinal))
-        {
-            if (decision != "continue" || !queued.View.Prompts.Any(p => p.Id == requestId && p.Kind == CodexRecovery.Kind))
-                throw new IOException("该任务状态已变化，请刷新后再操作。");
-            await queued.SendAsync(CodexRecovery.ContinueText, ct);
-            return;
-        }
         lock (gate) _ = RequireLiveState();
         if (requestId.StartsWith("codex-recovery:", StringComparison.Ordinal))
         {
@@ -496,7 +490,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     }
     private JsonNode RequireLiveState()
     {
-        if (savedQueue is not null) throw new IOException("请在 Codex 桌面执行此会话操作。");
+        if (savedQueue is not null) throw new IOException("无法直连 Codex，请在接入端启用实时共享。");
         if (savedView is { } view) throw new IOException(view.StatusDetail ?? "当前会话仅可查看已保存的历史。");
         return state ?? throw new IOException("请先选择会话。");
     }
@@ -551,9 +545,10 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         var recovery = CodexRecovery.Pending(latest, runtime);
         if (recovery is not null) prompts.Add(recovery);
         string detailText = CodexRecovery.TurnDetail(latest);
-        return new(Text(s["id"]), Text(s["title"]), Text(s["cwd"]), runtime == "systemError" ? "error" : runtime,
-            last is null ? null : Text(last["turnId"]), messages, prompts,
+        return new(Text(s["id"]), Text(s["title"]), Text(s["cwd"]), last is not null ? "active" : runtime == "systemError" ? "error" : runtime,
+            last is null ? null : Text(last["turnId"] ?? last["id"]), messages, prompts,
             StatusDetail: recovery?.Detail ?? (detailText.Length == 0 ? null : detailText),
+            CanSteer: true, CanStop: last is not null, CanSend: last is not null || runtime != "active",
             Model: Text(s["latestCollaborationMode"]?["settings"]?["model"] ?? s["latestModel"]), Mode: Text(s["latestCollaborationMode"]?["mode"]));
     }
     internal static string Text(JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out var text) ? text : n?.ToJsonString() ?? "";

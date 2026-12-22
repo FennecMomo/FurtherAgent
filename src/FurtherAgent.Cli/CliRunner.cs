@@ -148,6 +148,8 @@ This CLI does not read or modify WPF settings and never opens a desktop window.
                 if (command is "files" or "upload" or "download" or "thumbnail" or "send" or "interrupt-send")
                 {
                     var agents = Json.Read<AgentInfo[]>(await Call("agents", null));
+                    if (command is "send" or "interrupt-send" && CodexDirectInput.Unavailable(agents.FirstOrDefault(a => a.Available), Json.Read<SessionView>(view)))
+                        throw new IOException(CodexDirectInput.Required);
                     bool supported = agents.Any(a => a.Available && a.CanFiles);
                     if (delivery != "auto" && !agents.Any(a => a.Available && a.CanChooseDelivery))
                         throw new NotSupportedException("Remote adapter does not support explicit delivery modes.");

@@ -32,7 +32,6 @@ internal sealed partial class MiniWindow
         input.RowDefinitions.Add(new() { Height = GridLength.Auto });
         input.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
         Grid.SetRow(composer, 1);
-        Grid.SetRow(send, 1);
         var strip = new ScrollViewer
         {
             Content = imageStrip, Height = 28, Margin = new Thickness(0, 0, 0, 4), Visibility = Visibility.Collapsed,

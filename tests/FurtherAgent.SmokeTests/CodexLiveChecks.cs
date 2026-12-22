@@ -71,16 +71,31 @@ internal static class CodexLiveChecks
         var older = await ReadAsync();
         check(ready.Messages.Count == 0 && older["method"]?.ToString() == "thread/turns/list" &&
             older["params"]?["cursor"]?.ToString() == "older", "shared attach returns the first page before hydrating older turns");
-        await ReplyAsync(older, new { data = new[] { new { id = "old-turn", status = "completed",
-            items = new[] { new { id = "old-reply", type = "agentMessage", text = "旧回复" } } } } });
-        await olderReady.Task.WaitAsync(ct);
+        await ReplyAsync(older, new { data = new object[] { new { id = "old-turn", status = "completed",
+            items = new[] { new { id = "old-reply", type = "agentMessage", text = "旧回复" } } },
+            new { id = "stale", status = "inProgress", items = Array.Empty<object>() } } });
+        var hydrated = await olderReady.Task.WaitAsync(ct);
+        check(hydrated.Status == "idle" && hydrated.TurnId is null && hydrated.CanStop == false,
+            "an unfinished historical turn cannot hijack steering or stop after a later completion");
         check(!finished.Task.IsCompleted, "hydrating older completed turns does not emit a completion notification");
+
+        var uncertain = controller.SendAsync("未收到确认", ct);
+        await ReplyAsync(await ReadAsync(), new { });
+        try { await uncertain; throw new InvalidOperationException("Missing turn receipt was treated as accepted."); }
+        catch (SubmissionUncertainException) { }
+        var afterUncertain = await controller.AttachAsync("", ct);
+        check(afterUncertain.CanSend && afterUncertain.Messages.All(m => m.Text != "未收到确认"),
+            "an unconfirmed start leaves no false echo and does not permanently lock the session");
 
         var submit = controller.SendAsync("开始这一轮", ct);
         var start = await ReadAsync();
         check(start["method"]?.ToString() == "turn/start" && start["params"]?["threadId"]?.ToString() == Id, "idle Codex input starts a turn on the existing server");
         object turn = new { id = Turn, status = "inProgress", items = Array.Empty<object>() };
         await ReplyAsync(start, new { turn });
+        await submit;
+        var acknowledged = await controller.AttachAsync("", ct);
+        check(acknowledged.Status == "active" && acknowledged.CanStop == true && acknowledged.TurnId == Turn,
+            "a start receipt immediately exposes the running turn before the event arrives");
         var retrying = new TaskCompletionSource<SessionView>(TaskCreationOptions.RunContinuationsAsynchronously);
         controller.Changed += v => { if (v.StatusDetail?.Contains("正在重试") == true) retrying.TrySetResult(v); };
         await NotifyAsync("turn/started", new { threadId = Id, turn });
@@ -88,11 +103,24 @@ internal static class CodexLiveChecks
         check((await retrying.Task.WaitAsync(ct)).Status == "active", "transient timeout is shown as retrying without terminal failure");
         await NotifyAsync("item/agentMessage/delta", new { threadId = Id, turnId = Turn, itemId = "answer", delta = "第一段" });
         await NotifyAsync("item/agentMessage/delta", new { threadId = Id, turnId = Turn, itemId = "answer", delta = "第二段" });
-        await submit;
         var active = await streamed.Task.WaitAsync(ct);
         check(active.StatusDetail is null, "resumed output clears the retry notice");
         check(active.TurnId == Turn && active.CanStop == true && active.Messages.Last().Text == "第一段第二段",
             "native deltas update the live reply and retain the active turn identity");
+
+        var change = controller.ConfigureAsync("fixture-next", "openai", "plan", "high", ct);
+        var catalog = await ReadAsync();
+        check(catalog["method"]?.ToString() == "model/list", "model selection uses the live endpoint");
+        await ReplyAsync(catalog, new { data = new[] { new { model = "fixture-next", supportedReasoningEfforts = new[] { new { reasoningEffort = "high" } } } } });
+        var update = await ReadAsync();
+        check(update["method"]?.ToString() == "thread/settings/update" &&
+            update["params"]?["threadId"]?.ToString() == Id && update["params"]?["model"]?.ToString() == "fixture-next" &&
+            update["params"]?["effort"]?.ToString() == "high", "model and effort target the selected thread without stopping the current turn");
+        await ReplyAsync(update, new { });
+        await change;
+        var switched = await controller.AttachAsync("", ct);
+        check(switched.Model == "fixture-next" && switched.Mode == "plan" && switched.TurnId == Turn,
+            "model acknowledgement persists even without a settings broadcast");
 
         var steer = controller.SendAsync("补充指令", ct);
         var follow = await ReadAsync();
@@ -100,6 +128,11 @@ internal static class CodexLiveChecks
             "active Codex input steers the exact current turn");
         await ReplyAsync(follow, new { turnId = Turn });
         await steer;
+        check((await controller.AttachAsync("", ct)).Messages.Count(m => m.Text == "补充指令") == 1,
+            "steering receipt shows input immediately before the native echo");
+        await NotifyAsync("item/completed", new { threadId = Id, turnId = Turn,
+            item = new { id = "native-steer", clientId = follow["params"]?["clientUserMessageId"]?.ToString(), type = "userMessage",
+                content = new[] { new { type = "text", text = "补充指令" } } } });
 
         await WriteAsync(new
         {
@@ -108,6 +141,8 @@ internal static class CodexLiveChecks
                 permissions = new { network = new { enabled = true } } }
         });
         var prompted = await approval.Task.WaitAsync(ct);
+        check(prompted.Messages.Count(m => m.Text == "补充指令") == 1,
+            "the native item replaces the receipt without duplicating user text");
         var answer = controller.RespondAsync(prompted.Prompts.Single().Id, "acceptForSession", null, ct);
         var response = await ReadAsync();
         check(response["id"]?.ToString() == "804" && response["result"]?["scope"]?.ToString() == "session" &&
@@ -122,9 +157,18 @@ internal static class CodexLiveChecks
             "stop targets the native active turn");
         await ReplyAsync(interrupt, new { });
         await stop;
+        var stopped = new TaskCompletionSource<SessionView>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.Changed += v => { if (v.Status == "idle") stopped.TrySetResult(v); };
+        await NotifyAsync("thread/status/changed", new { threadId = Id, status = new { type = "idle" } });
+        var statusOnly = await stopped.Task.WaitAsync(ct);
+        check(statusOnly.CanStop == false && statusOnly.TurnId is null && statusOnly.CanSend,
+            "native idle clears the stale active turn before the final turn payload arrives");
         await NotifyAsync("turn/completed", new { threadId = Id, turn = new { id = Turn, status = "completed", items = Array.Empty<object>() } });
         var completion = await finished.Task.WaitAsync(ct);
         check(completion.SessionId == Id && completion.TurnId == Turn, "completion notification uses the authoritative live turn event");
+        var idle = await controller.AttachAsync("", ct);
+        check(idle.Status == "idle" && idle.CanStop == false && idle.TurnId is null && idle.Model == "fixture-next",
+            "completion clears the stop target and retains the selected model");
         check(failures.IsEmpty, "history, transient retries and restored output never emit a failure");
 
         var configure = controller.ConfigurePermissionsAsync(":workspace", ct);

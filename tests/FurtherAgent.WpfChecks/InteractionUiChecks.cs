@@ -140,6 +140,7 @@ internal static class InteractionUiChecks
             var miniType = mini.GetType();
             var miniComposer = (TextBox)miniType.GetField("composer", Private)!.GetValue(mini)!;
             var miniSend = (Button)miniType.GetField("send", Private)!.GetValue(mini)!;
+            var miniStop = (Button)miniType.GetField("stop", Private)!.GetValue(mini)!;
             var miniStatus = (TextBlock)miniType.GetField("statusLabel", Private)!.GetValue(mini)!;
             await Until(() => miniSend.IsEnabled);
             var miniContext = (StackPanel)miniType.GetField("context", Private)!.GetValue(mini)!;
@@ -201,9 +202,23 @@ internal static class InteractionUiChecks
             Invoke("Render", Json.Read<SessionView>(await remote.Peer.CallAsync("attach", new { id = "history" })));
             adapter.Publish(latest with { Status = "queued", CanSteer = false });
             var mainSend = Find<Button>("SendButton");
-            await Until(() => (string)mainSend.Content == "排队发送" && miniStatus.Text == "排队中");
-            Require((string)miniSend.Content == "排队" && AgentIndicator.From(true, false, latest with { Status = "queued" }).Label == "排队中",
-                "native queued-only capabilities label both send buttons and the existing queued badge correctly");
+            await Until(() => !mainSend.IsEnabled && !miniSend.IsEnabled && miniStatus.Text == "只读历史");
+            Require(!mainSend.IsEnabled && !miniSend.IsEnabled && !Find<Button>("ModelButton").IsEnabled,
+                "legacy Codex queue-only snapshots block writes and model changes in both windows");
+            adapter.Publish(latest with { Status = "active", CanSteer = true, CanStop = true, TurnId = "active-turn" });
+            await Until(() => mainSend.IsEnabled && miniSend.IsEnabled && miniStatus.Text == "执行中");
+            Require(Find<Button>("StopButton").IsEnabled && (string)mainSend.Content == "追加指令",
+                "a live turn restores steering and stop in the main window");
+            Require(miniStop.Visibility == Visibility.Visible && miniStop.IsEnabled,
+                "mini offers a separate stop action alongside steering");
+            miniStop.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await Until(() => adapter.Stops == 1 && miniStop.IsEnabled);
+            Require(adapter.Stops == 1 && secondStatus.Text == "空闲",
+                "mini stop reaches the attached adapter exactly once and leaves the other mini idle");
+            adapter.Publish(latest with { Status = "idle", CanSteer = true, CanStop = false });
+            await Until(() => miniStatus.Text == "空闲");
+            Require(miniStop.Visibility == Visibility.Collapsed && !Find<Button>("StopButton").IsEnabled,
+                "idle removes both stop targets");
             adapter.Acknowledgement = new(TaskCreationOptions.RunContinuationsAsynchronously);
             composer.Text = "需要核对的发送";
             Invoke("Send_Click", window, new RoutedEventArgs());
@@ -228,6 +243,13 @@ internal static class InteractionUiChecks
             await Until(() => adapter.Permission == ":read-only" && !Busy());
             Require(adapter.Permission == ":read-only", "actual WPF permission action traverses relay and adapter capability");
             Require(adapter.Model == "model-a", "permission action does not invoke or overwrite model configuration");
+            Invoke("ApplyModelSettings", settings with { Models = [new("model-a", "openai", "A"), new("model-b", "openai", "B")],
+                CanChangeModel = true, RequireModelSelection = true }, "history");
+            Find<ComboBox>("ModelPicker").SelectedIndex = 1;
+            Find<Button>("ApplyModelButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await Until(() => adapter.Model == "model-b" && !Busy());
+            Require(Find<Button>("ModelButton").Content.ToString()!.EndsWith("model-b", StringComparison.Ordinal) &&
+                adapter.Permission == ":read-only", "model selection sends and displays the exact model ID without changing permissions");
         }
         finally
         {
@@ -239,7 +261,7 @@ internal static class InteractionUiChecks
     private sealed class InteractionAdapter : IAgentAdapter
     {
         public string Permission = ":workspace", Model = "model-a";
-        public int Sends;
+        public int Sends, Stops;
         public volatile bool Accepted;
         public TaskCompletionSource Acknowledgement = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public AgentInfo Info => new("codex", "interaction fixture", true, "isolated fixture", CanConfigure:true);
@@ -250,8 +272,9 @@ internal static class InteractionUiChecks
         public Task<SessionView> AttachAsync(string id, CancellationToken ct) => Task.FromResult(new SessionView(id,"发送验证","fixture","idle",null,[],[]));
         public Task<AgentSettings> SettingsAsync(CancellationToken ct) => Task.FromResult(new AgentSettings(Model,"openai","default",[],false,false,"fixture", Permission:Permission, CanChangePermissions:true));
         public Task ConfigurePermissionsAsync(string permission, CancellationToken ct) { Permission = permission; return Task.CompletedTask; }
+        public Task ConfigureAsync(string model, string provider, string mode, CancellationToken ct) { Model = model; return Task.CompletedTask; }
         public async Task SendAsync(string text,CancellationToken ct) { Interlocked.Increment(ref Sends); await CodexSubmissionReceipt.WaitAsync(Acknowledgement.Task, () => Accepted, ct); }
-        public Task InterruptAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task InterruptAsync(CancellationToken ct) { Interlocked.Increment(ref Stops); return Task.CompletedTask; }
         public Task RespondAsync(string id,string decision,System.Text.Json.Nodes.JsonNode? response,CancellationToken ct)=>Task.CompletedTask;
         public ValueTask DisposeAsync()=>ValueTask.CompletedTask;
     }

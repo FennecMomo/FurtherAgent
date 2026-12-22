@@ -38,6 +38,9 @@ internal sealed partial class MiniWindow : Window
     private readonly StackPanel context = new() { Margin = new Thickness(4, 0, 4, 0) };
     private readonly ScrollViewer scroll;
     private readonly TextBox composer = new() { FontSize = 13, TextWrapping = TextWrapping.Wrap, AcceptsReturn = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(7), MinHeight = 48, Background = Brushes.White, Foreground = Brushes.Black, BorderBrush = Brushes.LightGray, BorderThickness = new Thickness(1), VerticalContentAlignment = VerticalAlignment.Top };
+    private bool stopping;
+    private readonly Button stop = new() { Content = "■", ToolTip = "停止当前任务", Width = 30, Height = 34, Padding = new Thickness(0),
+        Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 4, 0, 4) };
     private readonly Button send = new() { Content = "↑", Width = 34, Height = 34, Padding = new Thickness(0), Margin = new Thickness(4), VerticalAlignment = VerticalAlignment.Bottom, FontSize = 20 };
     private readonly Border ball;
     private readonly TextBlock title = new() { TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
@@ -210,7 +213,18 @@ internal sealed partial class MiniWindow : Window
         composer.PreviewKeyDown += (_, e) => { if (e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.Control && send.IsEnabled) { e.Handled = true; StartSending(); } };
         input.Children.Add(composer);
         send.Click += (_, _) => StartSending();
-        Grid.SetColumn(send, 1); input.Children.Add(send);
+        AutomationProperties.SetName(stop, "停止当前任务");
+        stop.Click += async (_, _) =>
+        {
+            if (stopping || !SessionReady || view?.CanStop != true || attachedPeer is not { } peer) return;
+            stopping = true;
+            RefreshSendAction();
+            try { await peer.CallAsync("interrupt", new { session = sessionId }, lifetime.Token); }
+            catch (Exception ex) { if (!closed) SetStatus(ex.Message); }
+            finally { stopping = false; if (!closed) RefreshSendAction(); }
+        };
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Children = { stop, send } };
+        Grid.SetRow(actions, 1); Grid.SetColumn(actions, 1); input.Children.Add(actions);
         InitializePastedImages(input);
         Grid.SetRow(input, 3); surface.Children.Add(input);
 
@@ -456,7 +470,7 @@ internal sealed partial class MiniWindow : Window
     private void Refresh(SessionView update)
     {
         if (update.Id != sessionId || closed) return;
-        view = update;
+        view = CodexDirectInput.Normalize(agent, update);
         if (!string.IsNullOrWhiteSpace(update.Title)) { SetSessionTitle(update.Title); SetStatus(update.Title); }
         UpdateRunStatus();
         RefreshSendAction();
@@ -473,14 +487,17 @@ internal sealed partial class MiniWindow : Window
     private void RefreshSendAction()
     {
         bool uncertain = submissionRecovery.IsUncertain(submissionKey);
-        bool queued = view?.CanSteer == false;
+        bool readOnly = CodexDirectInput.Unavailable(agent, view);
         bool ready = SessionReady && !sending;
         composer.IsEnabled = ready && view?.CanSend == true;
         send.IsEnabled = ready && !preparingImages && (uncertain || view?.CanSend == true);
         imageStrip.IsEnabled = !sending;
-        send.Content = uncertain ? "核对" : queued ? "排队" : "↑";
-        send.FontSize = uncertain || queued ? 11 : 20;
-        AutomationProperties.SetName(send, uncertain ? "核对上次发送" : queued ? "排队发送消息" : "发送消息");
+        send.Content = uncertain ? "核对" : "↑";
+        send.ToolTip = readOnly ? CodexDirectInput.Required : null;
+        stop.Visibility = SessionReady && view?.CanStop == true ? Visibility.Visible : Visibility.Collapsed;
+        stop.IsEnabled = ready && !stopping;
+        send.FontSize = uncertain ? 11 : 20;
+        AutomationProperties.SetName(send, uncertain ? "核对上次发送" : view?.TurnId is not null ? "追加指令" : "发送消息");
     }
 
     private void RenderLatestMessages()
@@ -563,7 +580,7 @@ internal sealed partial class MiniWindow : Window
             await submission;
             if (composer.Text == text) { SetDraft(""); writeDraft(""); }
             ClearPastedImages();
-            if (!closed) SetStatus(view?.CanSteer == false ? "消息已进入远端队列。" : "消息已由远端接收，结果以会话状态为准。");
+            if (!closed) SetStatus("消息已由远端接收，结果以会话状态为准。");
         }
         catch (SubmissionUncertainException ex)
         {

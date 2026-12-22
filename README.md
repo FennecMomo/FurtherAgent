@@ -1,5 +1,7 @@
 # FurtherAgent
 
+**Windows 与接入端 0.18.11 / Android 普通版 0.14.12** Codex 主版空闲时直接发送，执行中直接追加到当前轮次。主窗口、Mini 和手机支持中途停止。会话模型可在执行中选择，从后续轮次生效。只提供队列的接入端仅可查看历史，FurtherAgent 不再向 Codex 队列写入消息。在运行 Codex 的电脑上打开「设置 → 共享本机 Agent → 启动实时 Codex」。[首次启用及兼容说明](docs/Codex-Shared-App-Server.md)
+
 **Windows 与接入端 0.18.9 / Android 0.14.11 / Lite 0.1.2** 内置中继改用 HTTPS/WSS，保留原配对和直连。切换会话和重连时核对目标。Windows 在「设置 → 管理已保存连接」逐台管理设备，删除连接和重置本机配对码需要确认。Lite 新建对话会保留文字草稿，其他设备上的旧对话转为只读。安卓可以取消上传、移除附件，更新应用前会核对包名、版本和签名。[Lite 使用说明](docs/Codex-Lite.md) · [文件与图片交互](docs/File-Transfer.md)
 
 **Windows 0.18.5** 主窗口和 Mini 的图片预览支持鼠标位置滚轮缩放，放大后可拖动查看局部。

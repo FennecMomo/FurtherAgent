@@ -197,6 +197,31 @@ public partial class MainWindow : Window
         _ = Task.Delay(200).ContinueWith(_ => Dispatcher.BeginInvoke(() => { exitRequested = true; Close(); }));
         return new { success = true };
     }
+    private async void StartLiveCodex_Click(object sender, RoutedEventArgs e)
+    {
+        if (CodexSharedDesktop.Available) { HostStatus.Text = "Codex 实时接口已配置，请在控制端重新打开会话。"; return; }
+        StartLiveCodex.IsEnabled = ShareButton.IsEnabled = false;
+        try
+        {
+            var start = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"))
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
+                StandardErrorEncoding = Encoding.UTF8, WorkingDirectory = AppContext.BaseDirectory
+            };
+            foreach (string arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+                "[Console]::OutputEncoding=[Text.Encoding]::UTF8; try { & './Start-CodexSharedDesktop.ps1' -DesktopOnly } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }" })
+                start.ArgumentList.Add(arg);
+            using var process = System.Diagnostics.Process.Start(start) ?? throw new IOException("无法启动 Codex 实时共享。");
+            await process.WaitForExitAsync();
+            string error = process.ExitCode == 0 ? "" : await process.StandardError.ReadToEndAsync();
+            if (process.ExitCode != 0 || !CodexSharedDesktop.Available)
+                throw new IOException(string.IsNullOrWhiteSpace(error) ? "Codex 实时共享未启动，请检查桌面安装。" : error.Trim());
+            HostStatus.Text = host is null ? "Codex 已启动，请开启共享。" : "请在控制端重新打开会话以接入实时共享。";
+        }
+        catch (Exception ex) { HostStatus.Text = ex.Message; }
+        finally { StartLiveCodex.IsEnabled = ShareButton.IsEnabled = true; }
+    }
+
     private async void Share_Click(object sender, RoutedEventArgs e)
     {
         if (!ShareButton.IsEnabled) return;
@@ -235,7 +260,9 @@ public partial class MainWindow : Window
                 catch { await host.DisposeAsync(); host = null; throw; }
                 LocalCode.Text = DeviceIdentity.DisplayCode(host.Lease!.Code);
                 CopyCodeButton.IsEnabled = true;
-                HostStatus.Text = "等待连接。请将上方授权码发送给 A。";
+                HostStatus.Text = LocalBackend.SelectedIndex == 0 && !CodexSharedDesktop.Available
+                    ? "当前只能查看历史。请在任务完成后退出 Codex 桌面，再点“启动实时 Codex”。"
+                    : "等待连接。请将上方授权码发送给 A。";
                 ShareButton.Content = "停止共享";
             }
         }
@@ -422,7 +449,7 @@ public partial class MainWindow : Window
                 else if (remote == connection && selectedId == session.Id) Render(view);
                 return;
             }
-            Render(view); StatusBar.Text = view.StatusDetail ?? "已接入原桌面会话。发送指令会在 B 的原项目中执行。";
+            Render(view); StatusBar.Text = current?.StatusDetail ?? "已接入原桌面会话。发送指令会在 B 的原项目中执行。";
         }
         catch (Exception ex)
         {
@@ -464,18 +491,20 @@ public partial class MainWindow : Window
             : loadFailure is not null ? "网络已连接 · " + loadFailure.Phase + "失败" + (recovering ? "（自动重试）" : "（可刷新重试）")
             : recovering ? "网络已连接 · 正在加载会话…"
             : current is null ? (selectedId is null ? "已连接 · 请选择会话" : "正在加载会话…")
+            : CodexDirectInput.Unavailable(agent, current) ? CodexDirectInput.Required
             : current.Status == "readOnly" ? "会话已加载 · 只读历史"
             : SendUncertain ? "发送结果待确认 · 请核对远端会话"
             : current.Status is ("queued" or "inputQueued") && agent?.Id == "codex" ? "消息已进入 Codex 队列 · 等待原会话处理"
             : current.Prompts.Count > 0 ? "等待你的审批或回答"
             : current.Status is "active" or "running" ? "Agent 正在执行 / 生成回复…"
-            : current.Status == "codexStatePending" ? "会话已加载 · 执行状态待同步"
-            : "会话已加载 · 等待指令（其他入口运行状态不可见）";
+            : current.Status is "error" or "failed" ? "执行异常"
+            : "会话已加载 · 等待指令";
     }
     private void Render(SessionView view) => RenderSnapshot(view, false);
     private void RenderSnapshot(SessionView view, bool historyNavigation)
     {
         if (view.Id != selectedId) return;
+        view = CodexDirectInput.Normalize(agent, view);
         if (!historyNavigation) view = History.Accept(view);
         current = view; UpdateHistoryActions(); ModelButton.Content = string.IsNullOrWhiteSpace(view.Model) ? "模型与模式" : (view.Mode == "plan" ? "Plan" : "Build") + " · " + view.Model;
         var (referencedFiles, inlineImages) = ReferencedChatFiles(view);
@@ -682,7 +711,7 @@ public partial class MainWindow : Window
         ArchiveButton.IsEnabled = enabled && current is not null && agent?.CanArchive == true && current.Status is not ("active" or "running");
         DeliveryPicker.Visibility = agent?.CanChooseDelivery == true ? Visibility.Visible : Visibility.Collapsed;
         DeliveryPicker.IsEnabled = enabled;
-        SendButton.Content = uncertain ? "核对发送" : DeliveryMode == "queue" || current?.CanSteer == false ? "排队发送"
+        SendButton.Content = uncertain ? "核对发送" : DeliveryMode == "queue" ? "排队发送"
             : DeliveryMode == "steer" || current?.Status is "active" or "running" ? "追加指令" : "发送";
         StopButton.IsEnabled = enabled && (current?.CanStop ?? current?.Status == "active");
         UpdateComposerActions();
@@ -700,7 +729,7 @@ public partial class MainWindow : Window
         if (current is null || actionBusy) return;
         var submissionKey = SelectedSubmissionKey;
         if (submissionKey is { } key && submissionRecovery.PromptIfUncertain(this, key)) return;
-        if (!current.CanSend) return;
+        if (!current.CanSend || CodexDirectInput.Unavailable(agent, current)) return;
         string text = Composer.Text;
         if (string.IsNullOrWhiteSpace(text) && attachedFiles.Count == 0) return;
         var ids = attachedFiles.Select(f => f.Id).ToArray(); string id = current!.Id;
@@ -1043,7 +1072,9 @@ public partial class MainWindow : Window
             try
             {
                 await peer.CallAsync("configure", new { session = modelSession, model = (ModelPicker.SelectedItem as ModelOption)?.Id ?? ModelPicker.Text.Trim(), provider = ProviderText.Text.Trim(), mode = (ModePicker.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "default", reasoningEffort = ReasoningPicker.IsEnabled ? ReasoningPicker.SelectedItem as string : null });
-                ModelButton.Content = (ModePicker.SelectedIndex == 1 ? "Plan" : "Build") + " · " + ModelPicker.Text.Trim();
+                if (current?.Id == modelSession)
+                    ModelButton.Content = (ModePicker.SelectedIndex == 1 ? "Plan" : "Build") + " · " +
+                        ((ModelPicker.SelectedItem as ModelOption)?.Id ?? ModelPicker.Text.Trim());
                 CloseOverlays();
             }
             catch (Exception ex) { ModelError.Text = ex.Message; throw; }

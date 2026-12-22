@@ -19,6 +19,9 @@ internal sealed class CodexLiveSession : IAsyncDisposable
     private Task? earlierHistory;
     private int deltaPending;
     private bool waitingForTurn;
+    private long settingsRevision;
+    private string? inactiveTurnId;
+    private readonly bool lite;
     private string? retryingTurn;
     internal bool ReadyForReset
     {
@@ -35,6 +38,7 @@ internal sealed class CodexLiveSession : IAsyncDisposable
 
     public CodexLiveSession(string id, string? liteHome = null)
     {
+        lite = liteHome is not null;
         connection = new(liteHome);
         this.id = id;
         threadId = Guid.Parse(id).ToString("D");
@@ -107,7 +111,10 @@ internal sealed class CodexLiveSession : IAsyncDisposable
     private static string Text(JsonNode? node) => CodexDesktopAdapter.Text(node);
     private JsonArray Turns => thread!["turns"]!.AsArray();
     private JsonNode? FindTurn(string turnId) => Turns.LastOrDefault(t => Text(t?["id"]) == turnId);
-    private JsonNode? ActiveTurn => Turns.LastOrDefault(t => Text(t?["status"]) == "inProgress");
+    // Older history may still contain a stale inProgress record. Only the
+    // latest live turn can receive steering or interruption.
+    private JsonNode? ActiveTurn => Turns.LastOrDefault() is JsonObject last &&
+        Text(last["status"]) == "inProgress" && Text(last["id"]) != inactiveTurnId ? last : null;
     private string ActiveTurnId => Text(ActiveTurn?["id"]);
 
     private SessionView View()
@@ -133,7 +140,7 @@ internal sealed class CodexLiveSession : IAsyncDisposable
             Id = id, Title = title.Length == 0 ? "Codex 会话" : title, Status = status,
             Model = Text(settings["model"] ?? thread["model"]), Mode = Text(settings["collaborationMode"]?["mode"]),
             TurnId = ActiveTurnId is { Length: > 0 } activeId ? activeId : null,
-            CanSend = (status != "active" || ActiveTurnId.Length > 0) && thread["canAcceptDirectInput"]?.GetValue<bool>() != false,
+            CanSend = !waitingForTurn && (status != "active" || ActiveTurnId.Length > 0) && thread["canAcceptDirectInput"]?.GetValue<bool>() != false,
             CanStop = ActiveTurnId.Length > 0, CanSteer = true, CanConfigure = true,
             Prompts = prompts, StatusDetail = detail.Length == 0 ? null : detail
         };
@@ -188,6 +195,11 @@ internal sealed class CodexLiveSession : IAsyncDisposable
             case "serverRequest/resolved":
                 return args["requestId"] is { } resolved && requests.Remove(RequestKey(resolved));
             case "thread/status/changed":
+                if (Text(args["status"]?["type"]) is "idle" or "systemError")
+                {
+                    if (ActiveTurn is { } ended) inactiveTurnId = Text(ended["id"]);
+                    waitingForTurn = false;
+                }
                 thread!["status"] = args["status"]?.DeepClone();
                 return true;
             case "thread/name/updated":
@@ -195,6 +207,7 @@ internal sealed class CodexLiveSession : IAsyncDisposable
                 return true;
             case "thread/settings/updated":
                 if (args["threadSettings"] is not JsonObject values) return false;
+                settingsRevision++;
                 foreach (var (key, value) in values) settings[key] = value?.DeepClone();
                 return true;
             case "turn/started":
@@ -311,17 +324,53 @@ internal sealed class CodexLiveSession : IAsyncDisposable
             : new { threadId, input, clientUserMessageId = messageId, expectedTurnId = view.TurnId };
         try
         {
-            await CodexSubmissionReceipt.WaitAsync(connection.CallAsync(method, args, ct),
+            async Task SubmitAsync()
+            {
+                var result = await connection.CallAsync(method, args, ct);
+                lock (gate)
+                {
+                    if (view.TurnId is null)
+                    {
+                        // The start receipt may arrive before turn/started. Do not
+                        // start another turn or lose the ability to stop this one.
+                        if (result["turn"] is not JsonObject started || Text(started["id"]).Length == 0)
+                            throw new SubmissionUncertainException("Codex 未返回启动轮次，请先核对原会话。");
+                        if (FindTurn(Text(started["id"])) is null && !lifetime.IsCancellationRequested &&
+                            Apply("turn/started", result, null, false))
+                            Changed?.Invoke(View());
+                    }
+                    else if (Text(result["turnId"]) != view.TurnId)
+                        throw new SubmissionUncertainException("追加回执与当前轮次不符，请先核对原会话。");
+                    else if (!lifetime.IsCancellationRequested && ActiveTurnId == view.TurnId &&
+                        ActiveTurn?["items"] is JsonArray items && !CodexSubmissionReceipt.Contains(thread, messageId))
+                    {
+                        // A steer receipt precedes the native user item while the model is busy.
+                        // Project it locally. ToView de-duplicates the eventual echo by client ID.
+                        items.Add(Json.Node(new { type = "steeringUserMessage", status = "accepted",
+                            id = "steer:" + messageId, clientUserMessageId = messageId, input }));
+                        Changed?.Invoke(View());
+                    }
+                }
+            }
+            await CodexSubmissionReceipt.WaitAsync(SubmitAsync(),
                 () => { lock (gate) return CodexSubmissionReceipt.Contains(thread, messageId); }, ct);
         }
-        catch (CodexAppServerRequestException)
-        {
-            lock (gate) waitingForTurn = false;
-            throw;
-        }
-        catch (IOException ex) when (ex is not SubmissionUncertainException && !ct.IsCancellationRequested)
+        catch (IOException ex) when (ex is not (SubmissionUncertainException or CodexAppServerRequestException) && !ct.IsCancellationRequested)
         {
             throw new SubmissionUncertainException("Codex 发送回执未确认。请先核对原会话，避免重复提交。", ex);
+        }
+        finally
+        {
+            // A rejected or lost start receipt must not permanently disable the
+            // session. The controller still protects unconfirmed drafts from replay.
+            lock (gate)
+            {
+                if (view.TurnId is null && waitingForTurn)
+                {
+                    waitingForTurn = false;
+                    if (!lifetime.IsCancellationRequested) Changed?.Invoke(View());
+                }
+            }
         }
     }
 
@@ -375,7 +424,7 @@ internal sealed class CodexLiveSession : IAsyncDisposable
         var models = await CodexSettingsCatalog.ModelsAsync(connection, provider, ct);
         string? usage;
         try { usage = CodexSettingsCatalog.Usage(await connection.CallAsync("account/rateLimits/read", new { }, ct)); }
-        catch (CodexAppServerRequestException) { usage = "套餐限额暂不可读。"; }
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is IOException or TimeoutException) { usage = "套餐限额暂不可读。"; }
         return new AgentSettings(model, provider, mode, models, models.Count > 0, true,
             "修改将应用于原 Codex 会话的后续轮次。", effort, models.Any(m => m.ReasoningEfforts?.Count > 0), usage,
             true, CodexPermissions.Current(Json.Node(new { latestThreadSettings = current })), true);
@@ -387,7 +436,7 @@ internal sealed class CodexLiveSession : IAsyncDisposable
         string previous;
         lock (gate)
         {
-            RequireIdle();
+            if (lite) RequireIdle();
             previous = Text(settings["effort"] ?? settings["reasoningEffort"]);
         }
         var models = await CodexSettingsCatalog.ModelsAsync(connection, provider, ct);
@@ -395,8 +444,25 @@ internal sealed class CodexLiveSession : IAsyncDisposable
             ?? throw new IOException("该模型不在当前 Codex 模型列表。");
         string? reasoning = CodexSettingsCatalog.SelectEffort(selected, effort, previous);
         var collaboration = new { mode, settings = new { model = selected.Id, reasoning_effort = reasoning, developer_instructions = (string?)null } };
-        lock (gate) RequireIdle();
+        long revision;
+        lock (gate)
+        {
+            if (lite) RequireIdle();
+            revision = settingsRevision;
+        }
         await connection.CallAsync("thread/settings/update", new { threadId, model = selected.Id, effort = reasoning, collaborationMode = collaboration }, ct);
+        lock (gate)
+        {
+            // Some versions acknowledge settings without broadcasting an update
+            // to the sender. A newer native notification always wins.
+            if (settingsRevision != revision) return;
+            settings["model"] = selected.Id;
+            settings["effort"] = reasoning;
+            settings["reasoningEffort"] = reasoning;
+            settings["collaborationMode"] = Json.Node(collaboration);
+            settingsRevision++;
+            Changed?.Invoke(View());
+        }
     }
 
     public Task ConfigurePermissionsAsync(string permission, CancellationToken ct)
