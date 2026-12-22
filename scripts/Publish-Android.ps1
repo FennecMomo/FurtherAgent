@@ -27,8 +27,12 @@ if ($store) {
     if (-not $env:FURTHERAGENT_ANDROID_STORE_PASSWORD) { throw 'Set FURTHERAGENT_ANDROID_STORE_PASSWORD for the configured keystore.' }
     $passwordArgs = @('-storepass:env', 'FURTHERAGENT_ANDROID_STORE_PASSWORD')
 } else {
-    # The original Xamarin build used the SDK default. Never generate a replacement.
-    $store = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Xamarin/Mono for Android/debug.keystore'
+    # Keep the original Xamarin alias and password, but prefer the app-specific copy.
+    $localData = [Environment]::GetFolderPath('LocalApplicationData')
+    $store = Join-Path $localData 'FurtherAgent-Signing/debug.keystore'
+    if (-not (Test-Path -LiteralPath $store -PathType Leaf)) {
+        $store = Join-Path $localData 'Xamarin/Mono for Android/debug.keystore'
+    }
     $passwordArgs = @('-storepass', 'android')
 }
 if (-not (Test-Path -LiteralPath $store -PathType Leaf)) { throw 'Original signing keystore not found. See docs/Android-Signing.md.' }

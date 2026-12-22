@@ -22,6 +22,11 @@
     <!-- Preserve binary locality for APK deltas; assembly blobs already contain compressed assemblies. -->
     <AndroidStoreUncompressedFileExtensions>.so</AndroidStoreUncompressedFileExtensions>
   </PropertyGroup>
+  <!-- The original signer uses Xamarin's standard alias. Redirect only this app's Release builds. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release' and '$(FURTHERAGENT_ANDROID_KEYSTORE)' == ''
+                            and '$(LocalAppData)' != '' and Exists('$(LocalAppData)/FurtherAgent-Signing/debug.keystore')">
+    <_ApkDebugKeyStore>$(LocalAppData)/FurtherAgent-Signing/debug.keystore</_ApkDebugKeyStore>
+  </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)' == 'Release' and '$(FURTHERAGENT_ANDROID_KEYSTORE)' != ''">
     <AndroidKeyStore>true</AndroidKeyStore>
     <AndroidSigningKeyStore>$(FURTHERAGENT_ANDROID_KEYSTORE)</AndroidSigningKeyStore>

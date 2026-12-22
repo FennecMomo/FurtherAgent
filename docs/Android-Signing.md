@@ -10,13 +10,21 @@
 ./scripts/Publish-Android.ps1 -CheckSigningOnly
 ```
 
-脚本使用 JDK 21 的 keytool，可通过 `JAVA_HOME` 或 `-JavaSdkDirectory` 指定 JDK 目录。未指定时也会检查项目的 `artifacts/android-tools/jdk21`。默认兼容原 Windows 打包机的 `%LOCALAPPDATA%\Xamarin\Mono for Android\debug.keystore` 和 `androiddebugkey`。它必须已存在、条目类型为 `PrivateKeyEntry`，且叶证书 SHA-256 与项目记录一致。
+脚本使用 JDK 21 的 keytool，可通过 `JAVA_HOME` 或 `-JavaSdkDirectory` 指定 JDK 目录。未指定时也会检查项目的 `artifacts/android-tools/jdk21`。密钥库必须已存在，条目类型为 `PrivateKeyEntry`，且叶证书 SHA-256 与项目记录一致。
+
+在 Windows 上构建 Android 普通版或 Lite 的 Release 包时，按以下顺序选择签名。选中的密钥不匹配时停止，避免误用其他签名。
+
+1. 显式指定的 `FURTHERAGENT_ANDROID_KEYSTORE` 和对应口令。
+2. FurtherAgent 专用副本 `%LOCALAPPDATA%\FurtherAgent-Signing\debug.keystore`。
+3. 原打包机的 `%LOCALAPPDATA%\Xamarin\Mono for Android\debug.keystore`。
 
 核验通过后，请妥善保留原件，在仓库以外的私密目录做加密备份。不要把密钥库、私钥或口令提交到 Git、发进聊天或放进公开更新目录。只在家里电脑发布时，其他电脑无需持有私钥。
 
 ## 指定原密钥库或换电脑
 
-如需从另一台电脑签名，通过受保护的私有渠道移交原密钥库，在目标机的发布进程中配置下列环境变量。不要将口令写进脚本或命令行历史。
+如需从另一台 Windows 电脑签名，通过受保护的私有渠道移交原始 Xamarin 密钥库，将副本保存到上述专用目录，限制目录访问权限，再执行签名检查。原始副本沿用 SDK 的默认别名 `androiddebugkey` 和口令，无需覆盖其他项目共用的 Xamarin 文件。Debug 构建保持原设置。
+
+如果使用自定义路径、别名或口令，在目标机的发布进程中配置下列环境变量。不要将口令写进脚本或命令行历史。
 
 | 变量 | 用途 |
 | --- | --- |
