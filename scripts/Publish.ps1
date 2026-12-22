@@ -2,7 +2,7 @@ param([switch]$AllowLegacyForce, [switch]$SkipDesktopUpdate)
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path $PSScriptRoot -Parent
 [xml]$props = Get-Content (Join-Path $repoRoot 'Directory.Build.props')
-$version = [string]$props.Project.PropertyGroup.Version
+$version = $props.SelectSingleNode('/Project/PropertyGroup[not(@Condition)]/Version').InnerText
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid version.' }
 $releaseDir = Join-Path $repoRoot "artifacts/release/$version"
 New-Item -ItemType Directory -Force $releaseDir | Out-Null

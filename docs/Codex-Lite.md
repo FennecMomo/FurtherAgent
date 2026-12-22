@@ -48,4 +48,4 @@ Copy-Item scripts/Start-CodexLite.cmd artifacts/lite-host
 dotnet run --project tests/FurtherAgent.SmokeTests -c Release -- --codex-lite-checks
 ```
 
-CLI 检查需能定位 codex.exe，可设置 `FURTHERAGENT_CODEX_EXECUTABLE`。检查使用临时目录，不发起模型请求。APK 默认使用打包机的 Android 开发签名。
+CLI 检查需能定位 codex.exe，可设置 `FURTHERAGENT_CODEX_EXECUTABLE`。检查使用临时目录，不发起模型请求。Lite 与普通版共用[固定的发布签名](Android-Signing.md)，包名和更新清单保持独立。

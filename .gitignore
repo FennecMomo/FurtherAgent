@@ -32,6 +32,10 @@ packages/
 *.pubxml.user
 *.pfx
 *.p12
+*.keystore
+*.jks
+*.keystore.*
+*.jks.*
 .env
 .env.*
 !.env.example

@@ -12,6 +12,8 @@
     <ApplicationVersion>1412</ApplicationVersion>
     <SupportedOSPlatformVersion>26.0</SupportedOSPlatformVersion>
     <AndroidPackageFormats>apk</AndroidPackageFormats>
+    <!-- Public signer shared by the distributed Android 0.14.10 and Lite 0.1.3 APKs. -->
+    <FurtherAgentSignerSha256>cf8f9c8e109babd04c858ff755780dbfefe9c63524904eb51f0b66c9b4f9148d</FurtherAgentSignerSha256>
     <PublishTrimmed>false</PublishTrimmed>
     <RunAOTCompilation>false</RunAOTCompilation>
     <!-- Avoid MAUI 10 Release JNI registration crash; see dotnet/maui#35209. -->
@@ -20,6 +22,33 @@
     <!-- Preserve binary locality for APK deltas; assembly blobs already contain compressed assemblies. -->
     <AndroidStoreUncompressedFileExtensions>.so</AndroidStoreUncompressedFileExtensions>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release' and '$(FURTHERAGENT_ANDROID_KEYSTORE)' != ''">
+    <AndroidKeyStore>true</AndroidKeyStore>
+    <AndroidSigningKeyStore>$(FURTHERAGENT_ANDROID_KEYSTORE)</AndroidSigningKeyStore>
+    <AndroidSigningKeyAlias>$(FURTHERAGENT_ANDROID_KEY_ALIAS)</AndroidSigningKeyAlias>
+    <AndroidSigningKeyAlias Condition="'$(AndroidSigningKeyAlias)' == ''">androiddebugkey</AndroidSigningKeyAlias>
+    <AndroidSigningStorePass>env:FURTHERAGENT_ANDROID_STORE_PASSWORD</AndroidSigningStorePass>
+    <AndroidSigningKeyPass>$(AndroidSigningStorePass)</AndroidSigningKeyPass>
+    <AndroidSigningKeyPass Condition="'$(FURTHERAGENT_ANDROID_KEY_PASSWORD)' != ''">env:FURTHERAGENT_ANDROID_KEY_PASSWORD</AndroidSigningKeyPass>
+  </PropertyGroup>
+  <Target Name="RequireExistingAndroidSigningKey" BeforeTargets="_CreateAndroidDebugSigningKey"
+          Condition="'$(Configuration)' == 'Release' and '$(AndroidKeyStore)' != 'true'">
+    <Error Condition="!Exists('$(_ApkDebugKeyStore)')"
+           Text="缺少原 Android 签名密钥库，不能为发布版自动创建新签名。请参阅 docs/Android-Signing.md。" />
+  </Target>
+  <Target Name="VerifyFurtherAgentApkSignature" AfterTargets="_Sign" DependsOnTargets="_ResolveMonoAndroidSdks"
+          Condition="'$(Configuration)' == 'Release'">
+    <Exec Command="&quot;$(JavaToolPath)/java&quot; -jar &quot;$(ApkSignerJar)&quot; verify --print-certs &quot;$(ApkFileSigned)&quot;"
+          ConsoleToMSBuild="true" StandardOutputImportance="Low">
+      <Output TaskParameter="ConsoleOutput" ItemName="_FurtherAgentApkReport" />
+    </Exec>
+    <ItemGroup>
+      <_FurtherAgentSigners Include="@(_FurtherAgentApkReport)"
+          Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(_FurtherAgentApkReport.Identity)', '^Signer #[0-9]+ certificate SHA-256 digest: '))" />
+    </ItemGroup>
+    <Error Condition="'@(_FurtherAgentSigners)' != 'Signer #1 certificate SHA-256 digest: $(FurtherAgentSignerSha256)'"
+           Text="APK 签名与线上版本不符，已停止交付。实际 @(_FurtherAgentSigners)，预期 $(FurtherAgentSignerSha256)。请参阅 docs/Android-Signing.md。" />
+  </Target>
   <PropertyGroup Condition="'$(FurtherLite)' == 'true'">
     <ApplicationTitle>FurtherAgent Lite</ApplicationTitle>
     <ApplicationId>top.fennecmomo.furtheragent.lite</ApplicationId>

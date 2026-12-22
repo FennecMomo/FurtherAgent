@@ -208,6 +208,8 @@ Android 0.9.6 配合新版接入端支持上滑到顶加载更早记录，每次
 
 ## 测试与发布
 
+Android 普通版和 Lite 使用相同的发布证书。首次在一台电脑打包前，运行 `./scripts/Publish-Android.ps1 -CheckSigningOnly` 核对原密钥库。请将私钥及其备份保存在仓库外。[签名核对与换机说明](docs/Android-Signing.md)
+
 ```powershell
 dotnet build FurtherAgent.slnx
 dotnet tests/FurtherAgent.SmokeTests/bin/Debug/net10.0/FurtherAgent.SmokeTests.dll
