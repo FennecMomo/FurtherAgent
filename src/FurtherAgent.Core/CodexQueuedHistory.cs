@@ -8,12 +8,15 @@ internal sealed class CodexQueuedHistory(JsonObject thread, bool supportsPaging 
     string? olderCursor = null, IReadOnlySet<string>? expandedOlderTurns = null)
 {
     internal const int PageSize = 16;
+    internal const int DetailBatch = 64;
     internal JsonObject Thread { get; } = thread;
     internal JsonArray Turns => Thread["turns"] as JsonArray ?? [];
     internal bool HasOlder => !string.IsNullOrEmpty(olderCursor);
     internal bool NeedsDetails => Turns.Any(Summary);
     internal bool MoreDetails { get; private set; }
     internal Dictionary<string, List<ChatEntry>> Projected { get; } = new(StringComparer.Ordinal);
+    private IReadOnlyDictionary<string, List<ChatEntry>>? preview;
+    internal IReadOnlyDictionary<string, List<ChatEntry>> Visible => preview ?? Projected;
     internal CodexSavedSession.Lifecycle Lifecycle { get; private init; } = new();
     internal IReadOnlySet<string>? ExpandedOlderTurns { get; } = expandedOlderTurns;
 
@@ -66,6 +69,7 @@ internal sealed class CodexQueuedHistory(JsonObject thread, bool supportsPaging 
         var latest = Turns.LastOrDefault();
         var last = prior.Turns.LastOrDefault();
         long started = Environment.TickCount64;
+        int olderReads = 0;
         bool unavailable = false;
         foreach (var turn in Turns.OfType<JsonObject>().Reverse())
         {
@@ -85,10 +89,17 @@ internal sealed class CodexQueuedHistory(JsonObject thread, bool supportsPaging 
             {
                 // Keep changes in the owning desktop visible while loading older
                 // pages. Publish the index promptly even on a multi-GiB thread.
-                if (turn != latest && Environment.TickCount64 - started > 1100) { MoreDetails = true; continue; }
+                if (turn != latest)
+                {
+                    // Always advance at least once, even when the live turn alone
+                    // exceeded the time budget. Still poll it on every pass.
+                    if (olderReads >= DetailBatch || olderReads > 0 && Environment.TickCount64 - started > 1100)
+                    { MoreDetails = true; continue; }
+                    olderReads++;
+                }
                 try { items = await CodexLiveHistory.ReadItemsAsync(server, Guid.Parse(id).ToString("D"), turnId, ct); }
                 catch (CodexAppServerRequestException ex) when (ex.MethodNotFound) { unavailable = true; continue; }
-                catch (CodexHistoryPageTooLargeException) { continue; }
+                catch (CodexHistoryPageTooLargeException) { items = []; }
                 catch (Exception ex) when (!ct.IsCancellationRequested && ex is IOException or TimeoutException)
                 {
                     ConnectionDiagnostics.Record("codex", "history-items-partial", error: ex);
@@ -96,9 +107,9 @@ internal sealed class CodexQueuedHistory(JsonObject thread, bool supportsPaging 
                     continue;
                 }
             }
-            if (items.Count == 0) continue;
             if (turn == latest)
             {
+                if (items.Count == 0) continue;
                 CodexLiveSession.MergeTurnItems(turn, items);
                 turn["itemsView"] = "full";
                 continue;
@@ -107,8 +118,16 @@ internal sealed class CodexQueuedHistory(JsonObject thread, bool supportsPaging 
             CodexLiveSession.MergeTurnItems(detail, items);
             var one = new JsonObject { ["turns"] = new JsonArray(detail) };
             var messages = CodexDesktopAdapter.ToView(one).Messages.Select(OperationSummary.ForTransport).ToList();
-            if (messages.Count > 0) Projected[turnId] = messages;
+            // Empty and summary-only old turns also consumed a read. Retrying
+            // them indefinitely would starve all earlier pages.
+            Projected[turnId] = messages;
         }
+
+        // Publishing every partial batch invalidates the controller's pagination
+        // revision every second. Keep the first preview until the backfill is
+        // complete. The current turn, its status and ownership always stay live.
+        if (MoreDetails && prior.MoreDetails && TurnId(last) == TurnId(latest))
+            preview = prior.Visible;
     }
 
     private async Task<CodexQueuedHistory> ExpandAsync(ICodexMetadata server, string id, CancellationToken ct)

@@ -55,7 +55,55 @@ internal static class CodexQueueChecks
         await CheckCachedAttachAsync(initial, check);
         await CheckSavedStateAsync(check);
         await CheckOlderExpansionAsync(check);
+        await CheckStableBackfillAsync(check);
         await CheckWatchedTurnAfterLeaveAsync(initial, check);
+    }
+
+    private static async Task CheckStableBackfillAsync(Action<bool, string> check)
+    {
+        const int count = CodexQueuedHistory.DetailBatch * 3 + 2;
+        string live = "current";
+        var requests = new Metadata((method, args) =>
+        {
+            if (method == "thread/read") return SavedThread();
+            if (method == "thread/turns/list")
+            {
+                int offset = int.Parse(args["cursor"]?.ToString() ?? "0");
+                int take = Math.Min(count - offset, args["limit"]!.GetValue<int>());
+                var turns = new JsonArray();
+                foreach (int index in Enumerable.Range(offset, take))
+                {
+                    var turn = SavedTurn(index == 0 ? live : "summary", index.ToString());
+                    turn["itemsView"] = "summary";
+                    if (index == 0) turn["status"] = "inProgress";
+                    turns.Add(turn);
+                }
+                return new JsonObject { ["data"] = turns,
+                    ["nextCursor"] = offset + take < count ? (offset + take).ToString() : null };
+            }
+            if (method != "thread/items/list") throw new InvalidOperationException(method);
+            string id = args["turnId"]!.ToString();
+            if (id == "1") return Json.Node(new { data = Array.Empty<object>() });
+            return Json.Node(new { data = new[] { new { turnId = id, item = new
+                { type = "agentMessage", id = "extra", text = "detail-" + id } } } });
+        });
+        static SessionView Snapshot(CodexQueuedHistory h) => CodexSavedSession.ToView(h.Thread, h.Visible);
+        var start = await CodexQueuedHistory.OpenAsync(requests, ThreadId, default);
+        var first = await start.RefreshAsync(requests, ThreadId, default);
+        var window = HistoryPaging.Latest(Snapshot(first)).History!;
+        var second = await first.RefreshAsync(requests, ThreadId, default);
+        check(first.MoreDetails && second.MoreDetails && second.Projected.Count > first.Projected.Count &&
+            HistoryPaging.Page(Snapshot(second), window.Start, window.Revision).End == window.Start,
+            "a second background detail batch keeps the first paging revision valid");
+        live = "updated";
+        var next = await second.RefreshAsync(requests, ThreadId, default);
+        check(next.MoreDetails && Snapshot(next).Messages.Last().Text == live,
+            "a stable history preview still follows a change in the active turn");
+        for (int i = 0; next.MoreDetails && i < count; i++)
+            next = await next.RefreshAsync(requests, ThreadId, default);
+        check(!next.MoreDetails && Snapshot(next).Messages.Any(m => m.Text == "detail-" + (count - 1)) &&
+            requests.Calls.Count(c => c.Method == "thread/items/list" && c.Parameters["turnId"]?.ToString() == "1") == 1,
+            "empty details cannot starve older turns and the final history includes the oldest detail");
     }
 
     private static async Task CheckCachedAttachAsync(CodexQueuedSession.Initial initial, Action<bool, string> check)

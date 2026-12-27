@@ -57,7 +57,7 @@ internal sealed class CodexQueuedSession : IAsyncDisposable
         CancellationToken ct)
     {
         var thread = history.Thread;
-        var saved = CodexSavedSession.ToView(thread, history.Projected) with
+        var saved = CodexSavedSession.ToView(thread, history.Visible) with
         {
             Id = id,
             CanConfigure = false,
