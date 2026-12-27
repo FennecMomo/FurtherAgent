@@ -11,9 +11,14 @@ internal sealed class CodexQueuedHistory(JsonObject thread, bool supportsPaging 
     internal JsonObject Thread { get; } = thread;
     internal JsonArray Turns => Thread["turns"] as JsonArray ?? [];
     internal bool HasOlder => !string.IsNullOrEmpty(olderCursor);
+    internal bool NeedsDetails => Turns.Any(Summary);
+    internal bool MoreDetails { get; private set; }
+    internal Dictionary<string, List<ChatEntry>> Projected { get; } = new(StringComparer.Ordinal);
+    internal CodexSavedSession.Lifecycle Lifecycle { get; private init; } = new();
     internal IReadOnlySet<string>? ExpandedOlderTurns { get; } = expandedOlderTurns;
 
     internal static string TurnId(JsonNode? turn) => CodexDesktopAdapter.Text(turn?["id"] ?? turn?["turnId"]);
+    private static bool Summary(JsonNode? turn) => turn?["itemsView"]?.ToString() is "summary" or "notLoaded";
 
     internal static async Task<CodexQueuedHistory> OpenAsync(ICodexMetadata server, string id, CancellationToken ct)
     {
@@ -37,8 +42,11 @@ internal sealed class CodexQueuedHistory(JsonObject thread, bool supportsPaging 
         {
             var baseline = HasOlder ? await ExpandAsync(server, id, ct) : this;
             var metadata = await CodexSavedSession.ReadMetadataAsync(server, id, ct);
-            return new(await baseline.MergeAsync(server, metadata, id, ct),
-                expandedOlderTurns: HasOlder ? baseline.ExpandedOlderTurns : null);
+            var merged = await baseline.MergeAsync(server, metadata, id, ct);
+            var next = new CodexQueuedHistory(merged, expandedOlderTurns: HasOlder ? baseline.ExpandedOlderTurns : null)
+                { Lifecycle = Lifecycle };
+            await next.HydrateAsync(server, id, this, ct);
+            return next;
         }
         catch (CodexAppServerRequestException ex) when (ex.MethodNotFound)
         {
@@ -48,6 +56,58 @@ internal sealed class CodexQueuedHistory(JsonObject thread, bool supportsPaging 
                 ? turns.TakeWhile(turn => TurnId(turn) != oldest).Select(TurnId).ToHashSet(StringComparer.Ordinal)
                 : null;
             return new(full, false, expandedOlderTurns: older);
+        }
+    }
+
+    // Only the initial summaries and new/unfinished turns need item pages.
+    // Never ask for full native turns with inline media or tool output.
+    private async Task HydrateAsync(ICodexMetadata server, string id, CodexQueuedHistory prior, CancellationToken ct)
+    {
+        var latest = Turns.LastOrDefault();
+        var last = prior.Turns.LastOrDefault();
+        long started = Environment.TickCount64;
+        bool unavailable = false;
+        foreach (var turn in Turns.OfType<JsonObject>().Reverse())
+        {
+            string turnId = TurnId(turn);
+            if (turnId.Length == 0) continue;
+            if (turn != latest && prior.Projected.TryGetValue(turnId, out var projection))
+            {
+                Projected[turnId] = projection;
+                continue;
+            }
+            if (!Summary(turn) || unavailable) continue;
+            JsonArray items;
+            if (turn["status"]?.ToString() == "completed" && TurnId(last) == turnId &&
+                last?["status"]?.ToString() == "completed" && !Summary(last) && last["items"] is JsonArray known)
+                items = known;
+            else
+            {
+                // Keep changes in the owning desktop visible while loading older
+                // pages. Publish the index promptly even on a multi-GiB thread.
+                if (turn != latest && Environment.TickCount64 - started > 1100) { MoreDetails = true; continue; }
+                try { items = await CodexLiveHistory.ReadItemsAsync(server, Guid.Parse(id).ToString("D"), turnId, ct); }
+                catch (CodexAppServerRequestException ex) when (ex.MethodNotFound) { unavailable = true; continue; }
+                catch (CodexHistoryPageTooLargeException) { continue; }
+                catch (Exception ex) when (!ct.IsCancellationRequested && ex is IOException or TimeoutException)
+                {
+                    ConnectionDiagnostics.Record("codex", "history-items-partial", error: ex);
+                    unavailable = true;
+                    continue;
+                }
+            }
+            if (items.Count == 0) continue;
+            if (turn == latest)
+            {
+                CodexLiveSession.MergeTurnItems(turn, items);
+                turn["itemsView"] = "full";
+                continue;
+            }
+            var detail = (JsonObject)turn.DeepClone();
+            CodexLiveSession.MergeTurnItems(detail, items);
+            var one = new JsonObject { ["turns"] = new JsonArray(detail) };
+            var messages = CodexDesktopAdapter.ToView(one).Messages.Select(OperationSummary.ForTransport).ToList();
+            if (messages.Count > 0) Projected[turnId] = messages;
         }
     }
 
@@ -130,10 +190,7 @@ internal sealed class CodexQueuedHistory(JsonObject thread, bool supportsPaging 
 
     private static async Task<(JsonArray Items, string? Older)> ReadPageAsync(ICodexMetadata server, string id, string? cursor, CancellationToken ct)
     {
-        var page = await server.CallAsync("thread/turns/list", new
-        {
-            threadId = Guid.Parse(id).ToString("D"), cursor, limit = PageSize, sortDirection = "desc", itemsView = "full"
-        }, ct);
+        var page = await CodexLiveHistory.ReadPageAsync(server, Guid.Parse(id).ToString("D"), cursor, ct);
         if (page["data"] is not JsonArray items) throw new IOException("Codex 返回了无效的会话分页。");
         return (items, page["nextCursor"]?.GetValue<string>());
     }

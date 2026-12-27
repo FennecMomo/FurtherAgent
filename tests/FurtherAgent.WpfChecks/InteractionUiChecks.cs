@@ -76,6 +76,16 @@ internal static class InteractionUiChecks
             var composer = Find<TextBox>("Composer");
             var drafts = (Dictionary<string,string>)typeof(MainWindow).GetField("drafts", Private)!.GetValue(window)!;
             bool Busy() => (bool)typeof(MainWindow).GetField("actionBusy", Private)!.GetValue(window)!;
+            composer.Text = "桌面接手期间保留的草稿"; drafts["history"] = composer.Text;
+            Invoke("Render", latest with { Status = "active", CanSend = false, CanSteer = true, CanStop = false,
+                CanConfigure = false, StatusDetail = "桌面正在执行" });
+            Invoke("Send_Click", window, new RoutedEventArgs());
+            Require(!Find<Button>("SendButton").IsEnabled && !Find<Button>("StopButton").IsEnabled &&
+                !Find<Button>("ModelButton").IsEnabled && adapter.Sends == 0,
+                "a busy native desktop only permits following even when the host supports direct input");
+            Invoke("Render", latest with { CanSend = true, CanSteer = true, CanConfigure = true });
+            Require(Find<Button>("SendButton").IsEnabled && composer.Text == "桌面接手期间保留的草稿" && adapter.Sends == 0,
+                "desktop release restores controls without sending or discarding the saved draft");
             composer.Text = "已发送内容"; drafts["history"] = composer.Text;
             Invoke("Send_Click", window, new RoutedEventArgs());
             await Until(() => adapter.Sends == 1);

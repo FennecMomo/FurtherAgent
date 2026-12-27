@@ -261,7 +261,7 @@ public partial class MainWindow : Window
                 LocalCode.Text = DeviceIdentity.DisplayCode(host.Lease!.Code);
                 CopyCodeButton.IsEnabled = true;
                 HostStatus.Text = LocalBackend.SelectedIndex == 0 && !CodexSharedDesktop.Available
-                    ? "当前只能查看历史。请在任务完成后退出 Codex 桌面，再点“启动实时 Codex”。"
+                    ? "后台接入已开启。桌面占用的会话可跟读，释放后可直接操作。"
                     : "等待连接。请将上方授权码发送给 A。";
                 ShareButton.Content = "停止共享";
             }

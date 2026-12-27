@@ -2,8 +2,7 @@ using System.Text.Json.Nodes;
 
 namespace FurtherAgent.Core;
 
-// A subscription to the same App Server as Codex Desktop. All mutations are
-// addressed to that server's single owner and to the exact selected thread.
+// A subscription to one exact thread on its owning App Server.
 internal sealed class CodexLiveSession : IAsyncDisposable
 {
     private readonly CodexLiveConnection connection;
@@ -25,6 +24,8 @@ internal sealed class CodexLiveSession : IAsyncDisposable
     private long settingsRevision;
     private string? inactiveTurnId;
     private readonly bool lite;
+    private readonly bool background;
+    internal int TraceId => connection.TraceId;
     private string? retryingTurn;
     internal bool ReadyForReset
     {
@@ -33,23 +34,34 @@ internal sealed class CodexLiveSession : IAsyncDisposable
             lock (gate) return thread is not null && !waitingForTurn && CodexRecovery.CanReplaceLiteChat(View());
         }
     }
+    internal bool ReadyForRelease
+    {
+        get
+        {
+            // An idle status may arrive just before turn/completed. Wait for
+            // the terminal event and any outstanding native approvals.
+            lock (gate) return thread is not null && !waitingForTurn && requests.Count == 0 &&
+                Text(thread["status"]?["type"]) != "active" && Text(Turns.LastOrDefault()?["status"]) != "inProgress";
+        }
+    }
 
     public event Action<SessionView>? Changed;
     public event Action<string>? Faulted;
     public event Action<SessionCompletion>? Completed;
     public event Action<SessionFailure>? Failed;
 
-    public CodexLiveSession(string id, string? liteHome = null)
+    public CodexLiveSession(string id, string? liteHome = null, string? backgroundHome = null)
     {
         lite = liteHome is not null;
-        connection = new(liteHome);
+        background = backgroundHome is not null;
+        connection = new(backgroundHome ?? liteHome, background);
         this.id = id;
         threadId = Guid.Parse(id).ToString("D");
         connection.Received += Receive;
         connection.Faulted += error => Faulted?.Invoke(error);
     }
 
-    public async Task<SessionView> AttachAsync(string endpoint, CancellationToken ct)
+    public async Task<SessionView> AttachAsync(string endpoint, CancellationToken ct, CodexQueuedHistory? stored = null)
     {
         lock (gate)
         {
@@ -72,16 +84,43 @@ internal sealed class CodexLiveSession : IAsyncDisposable
         {
             thread = (JsonObject)snapshot.DeepClone();
             thread["turns"] ??= new JsonArray();
+            if (stored is not null) RestoreHistory(stored);
             settings = new JsonObject(reply.AsObject()
                 .Where(p => p.Key is not ("thread" or "initialTurnsPage"))
                 .Select(p => KeyValuePair.Create(p.Key, p.Value?.DeepClone())));
             foreach (var update in early) Apply(update.Method, update.Args, update.Request, bootstrap: true);
             early.Clear();
             string cursor = Text(page?["nextCursor"]);
-            if (cursor.Length > 0 || Turns.Any(NeedsItems))
+            if ((!background || stored?.HasOlder == true || stored?.MoreDetails == true) && (cursor.Length > 0 || Turns.Any(NeedsItems)))
                 earlierHistory = ReadEarlierAsync(cursor, lifetime.Token);
             return View();
         }
+    }
+
+    // The independent observer already owns the history cache. A short-lived
+    // writer needs the latest state, not a second copy of every native page.
+    private void RestoreHistory(CodexQueuedHistory stored)
+    {
+        if (Turns.Count == 0 || stored.Turns.Count == 0) return;
+        var ids = Turns.Select(CodexQueuedHistory.TurnId).ToArray();
+        // Only restore a contiguous overlap. A rollback or a replaced branch
+        // must never bring removed turns back into the current conversation.
+        int prefix = stored.Turns.TakeWhile(t => CodexQueuedHistory.TurnId(t) != ids[0]).Count();
+        if (prefix == stored.Turns.Count || stored.Turns.Count - prefix > ids.Length ||
+            !stored.Turns.Skip(prefix).Select(CodexQueuedHistory.TurnId).SequenceEqual(ids.Take(stored.Turns.Count - prefix))) return;
+        var combined = new JsonArray();
+        foreach (var turn in stored.Turns.Take(prefix)) combined.Add(turn?.DeepClone());
+        foreach (var turn in Turns.OfType<JsonObject>())
+        {
+            var recent = (JsonObject)turn.DeepClone();
+            var previous = stored.Turns.LastOrDefault();
+            if (NeedsItems(recent) && Text(recent["id"]) == CodexQueuedHistory.TurnId(previous) &&
+                previous?["status"]?.ToString() == "completed" && previous["items"] is JsonArray items)
+                MergeTurnItems(recent, items);
+            combined.Add(recent);
+        }
+        thread!["turns"] = combined;
+        foreach (var (key, messages) in stored.Projected) projectedHistory[key] = messages;
     }
 
     public void SetObserved(bool observed)
@@ -130,7 +169,7 @@ internal sealed class CodexLiveSession : IAsyncDisposable
                     Changed?.Invoke(View());
                 }
                 summaries = Turns.Reverse().Where(NeedsItems)
-                    .Select(t => Text(t?["id"])).Where(key => key.Length > 0).ToArray();
+                    .Select(t => Text(t?["id"])).Where(key => key.Length > 0 && !projectedHistory.ContainsKey(key)).ToArray();
             }
             turns.Clear();
             await HydrateItemsAsync(summaries, ct);
@@ -593,6 +632,17 @@ internal sealed class CodexLiveSession : IAsyncDisposable
     }
 
     private static string RequestKey(JsonNode request) => "codex-live:" + request.ToJsonString();
+
+    internal async Task UnsubscribeAsync()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        try { await connection.CallAsync("thread/unsubscribe", new { threadId }, timeout.Token); }
+        catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException or InvalidOperationException)
+        {
+            // Disposing our own transport also drops this subscription.
+            ConnectionDiagnostics.Record("codex", "unsubscribe-failed", connection.TraceId, error: ex);
+        }
+    }
 
     public async ValueTask DisposeAsync()
     {

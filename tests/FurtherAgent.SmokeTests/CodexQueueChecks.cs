@@ -29,6 +29,8 @@ internal static class CodexQueueChecks
             bridge.Calls.Select(call => call.Method).ToHashSet().SetEquals(["thread/read", "thread/turns/list", "thread/queue/list"]) &&
             bridge.Calls[0].Parameters["includeTurns"]?.GetValue<bool>() == false &&
             bridge.Calls[1].Parameters["limit"]?.GetValue<int>() == CodexQueuedHistory.PageSize &&
+            bridge.Calls[1].Parameters["itemsView"]?.ToString() == "summary" &&
+            bridge.Calls[1].Parameters["deferImages"]?.GetValue<bool>() == true &&
             bridge.Calls.All(call => call.Parameters["threadId"]?.ToString() == ThreadId),
             "Codex queue attachment reads a bounded first page for the selected thread without resuming it");
 
@@ -121,7 +123,14 @@ internal static class CodexQueueChecks
             view = await CodexQueuedSession.ReadAsync(bridge, ThreadId, default);
             check(view.Status == "active" && !view.CanSend && view.CanStop == false,
                 "only the matching lifecycle event identifies a running turn from an unloaded reader");
+            await File.AppendAllTextAsync(path, new string('x', 2_450_000) + "\n");
+            metadata["thread"]!["turns"]![0]!["items"]![0]!["phase"] = "final_answer";
+            var tracking = await CodexQueuedSession.ReadInitialAsync(bridge, ThreadId, default);
+            check(tracking.View.Status == "active", "a summary marked final cannot hide an active native turn behind a large tool result");
             await File.AppendAllTextAsync(path, Event("task_complete", "old-turn") + Event("task_started", "another") + "{");
+            check(tracking.History.Lifecycle.Read(tracking.History.Thread, "old-turn") == "idle",
+                "lifecycle tracking reads newly appended records and ignores another turn and incomplete JSON");
+            metadata["thread"]!["turns"]![0]!["items"]![0]!.AsObject().Remove("phase");
             view = await CodexQueuedSession.ReadAsync(bridge, ThreadId, default);
             check(view.Status == "idle", "matching completion wins over an unrelated turn and a partial final line");
             await File.WriteAllTextAsync(path, Json.Node(new { type = "session_meta", payload = new { id = "different" } })

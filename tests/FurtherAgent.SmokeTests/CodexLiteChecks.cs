@@ -18,6 +18,11 @@ internal static class CodexLiteChecks
         string Request() => Guid.NewGuid().ToString("N");
         try
         {
+            // A fresh CLI profile can start a plugin marketplace git ls-remote
+            // that survives the app-server and holds this temporary directory.
+            // These offline session tests never use marketplace plugins.
+            Directory.CreateDirectory(home);
+            File.WriteAllText(Path.Combine(home, "config.toml"), "[features]\nplugins = false\n");
             if (OperatingSystem.IsWindows()) LoginLinks(root, check);
             SessionInfo one;
             await using (var adapter = CodexDesktopAdapter.Lite(home))

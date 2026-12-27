@@ -18,6 +18,39 @@ internal static class CodexSessionCatalog
             .Take(MaxEntries).ToArray();
     }
 
+    // thread/list omits even named empty threads until the first user message.
+    // Verify our own creation receipts against the current profile. Never use a
+    // receipt alone to resurrect deleted sessions or bypass source filtering.
+    internal static async Task<IReadOnlyList<SessionInfo>> IncludeEmptyAsync(ICodexMetadata server, string home,
+        IReadOnlyList<SessionInfo> sessions, IReadOnlySet<string> internalIds, CancellationToken ct)
+    {
+        var directory = new DirectoryInfo(Path.Combine(home, "furtheragent", "create-requests"));
+        if (!directory.Exists) return sessions;
+        var known = sessions.Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var extra = new List<SessionInfo>();
+        foreach (var file in directory.EnumerateFiles("*.json").OrderByDescending(f => f.LastWriteTimeUtc).Take(32))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(file.Name), "N", out _)) continue;
+            try
+            {
+                if (file.Length > 64 * 1024 || file.LinkTarget is not null) continue;
+                var receipt = JsonNode.Parse(await File.ReadAllTextAsync(file.FullName, ct));
+                if (Text(receipt?["threadId"]) is not { } id || !Guid.TryParseExact(id, "D", out _) ||
+                    !known.Add(id) || internalIds.Contains(id) || Text(receipt?["cwd"]) is not { } cwd) continue;
+                var thread = await CodexSavedSession.ReadMetadataAsync(server, id, ct);
+                if (IsInternal(thread) || !string.IsNullOrEmpty(Text(thread["preview"])) ||
+                    Text(thread["cwd"]) is not { } path || !CodexWorkspaces.SamePath(path, cwd) ||
+                    Text(thread["name"]) is not { Length: > 0 } title) continue;
+                extra.Add(new(id, title, (thread["recencyAt"] ?? thread["updatedAt"])?.ToString() ?? "", path));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException)
+            { /* An incomplete receipt or missing thread does not invalidate the native list. */ }
+        }
+        return extra.Count == 0 ? sessions : sessions.Concat(extra).OrderByDescending(s => s.SortTime)
+            .ThenBy(s => s.Id).Take(MaxEntries).ToArray();
+    }
+
     private static async Task<IReadOnlyList<SessionInfo>> ReadPagesAsync(ICodexMetadata server, IReadOnlySet<string> internalIds, bool archived, CancellationToken ct)
     {
         var sessions = new Dictionary<string, SessionInfo>(StringComparer.Ordinal);

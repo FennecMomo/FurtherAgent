@@ -26,7 +26,7 @@ internal static class CodexLiveHistory
 
     public static async Task<JsonNode> ReadPageAsync(ICodexMetadata server, string threadId, string? cursor, CancellationToken ct)
     {
-        for (int limit = cursor is null ? 16 : 64; ; limit /= 2)
+        for (int limit = cursor is null ? CodexQueuedHistory.PageSize : 64; ; limit /= 2)
         {
             try
             {

@@ -10,6 +10,7 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
     private readonly Dictionary<string, Entry> sessions = [];
     private readonly Lazy<IAgentAdapter> catalog = new(factory);
     private readonly SemaphoreSlim catalogGate = new(1, 1);
+    private readonly CancellationTokenSource lifetime = new();
     private bool disposed;
     private event Action<SessionCompletion>? Completed;
     private event Action<SessionFailure>? Failed;
@@ -84,8 +85,11 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
     {
         Entry[] entries;
         lock (gate) { if (disposed) return; disposed = true; entries = sessions.Values.ToArray(); }
+        lifetime.Cancel();
+        foreach (var entry in entries) await entry.SharedWatch;
         foreach (var entry in entries) await entry.Adapter.DisposeAsync();
         if (catalog.IsValueCreated) await catalog.Value.DisposeAsync();
+        lifetime.Dispose();
     }
     private sealed class Entry
     {
@@ -107,6 +111,40 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
         private readonly string id;
         private volatile bool failed;
         private int observers;
+        public Task SharedWatch { get; private set; } = Task.CompletedTask;
+        public void WatchSharedOwner(CancellationToken ct)
+        {
+            if (Adapter is CodexDesktopAdapter { HasSharedSubscription: true } codex && SharedWatch.IsCompleted)
+                SharedWatch = WatchAsync(codex, ct);
+        }
+        private async Task WatchAsync(CodexDesktopAdapter codex, CancellationToken ct)
+        {
+            try
+            {
+                while (true)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(2), ct);
+                    await Operations.WaitAsync(ct);
+                    try
+                    {
+                        if (Retired || !ReferenceEquals(Adapter, codex) || !codex.HasSharedSubscription) return;
+                        await codex.CheckSharedOwnerAsync(ct);
+                        if (!codex.HasSharedSubscription) return;
+                    }
+                    finally { Operations.Release(); }
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                ConnectionDiagnostics.Record("codex", "shared-owner-changed", error: ex);
+                if (!ct.IsCancellationRequested && ReferenceEquals(Adapter, codex))
+                {
+                    failed = true;
+                    Faulted?.Invoke("Codex 桌面入口已变化，请重新打开会话。");
+                }
+            }
+        }
         public void Observe(bool add)
         {
             lock (stateGate) { observers += add ? 1 : -1; if (!Retired) Adapter.SetObserved(observers > 0); }
@@ -247,6 +285,7 @@ internal sealed class SharedAgentHub(Func<IAgentAdapter> factory) : IAsyncDispos
                 var attached = await next.Adapter.AttachAsync(id, ct);
                 next.CheckReady(afterAttach: true);
                 if (attached.Id != id) throw new IOException("接入端返回了不同的会话，请重新选择。");
+                next.WatchSharedOwner(hub.lifetime.Token);
                 if (!ReferenceEquals(selected, next))
                 {
                     Unsubscribe(); selected = next;

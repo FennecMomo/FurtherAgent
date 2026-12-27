@@ -9,7 +9,7 @@ if (args.Contains("--help"))
         通用：FURTHERAGENT_BACKEND=hermes|dsh-desktop|dsh-background|codex|codex-lite|antigravity、FURTHERAGENT_IDENTITY_FILE、FURTHERAGENT_NAME。
         Hermes：HERMES_API_URL（默认 http://127.0.0.1:8642）、HERMES_API_KEY_FILE 或 HERMES_API_KEY。
         DSH：FURTHERAGENT_DSH_EXE（后台匹配运行时）、FURTHERAGENT_DSH_DESCRIPTOR（可选固定实例）；先运行 Install-DshBridge.ps1 安装对应模式插件。
-        Codex：同一用户下的 Codex Desktop。共享实时接入使用 FURTHERAGENT_CODEX_APP_SERVER_WS_URL；可通过 Start-CodexSharedDesktop.ps1 一起启动。
+        Codex：同一用户下普通启动即可。需要与桌面同时控制同一会话时，可选 Start-CodexSharedDesktop.ps1 共享本机后台。
         Antigravity：通过 Install-AntigravitySidecar.ps1 配置 Antigravity 桌面 sidecar。可用 FURTHERAGENT_ANTIGRAVITY_IDENTITY_FILE 指定独立身份文件。
         --probe 读取能力和会话数量，不连接中继、不执行 Agent；DSH 后台模式会启动并退出独立运行时。退出接入端不会停止 Hermes 或 DSH 桌面；DSH 后台有运行或排队任务时拒绝关闭。
         """);

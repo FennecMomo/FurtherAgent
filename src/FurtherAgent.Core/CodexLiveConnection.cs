@@ -8,10 +8,11 @@ namespace FurtherAgent.Core;
 
 internal sealed class CodexHistoryPageTooLargeException() : IOException("Codex 历史页超过本机读取上限。");
 
-// Desktop uses a shared loopback socket. Lite owns a private stdio child per attached thread.
-internal sealed class CodexLiveConnection(string? liteHome = null) : ICodexMetadata
+// A shared desktop socket, or an isolated stdio process in the requested profile.
+internal sealed class CodexLiveConnection(string? home = null, bool background = false) : ICodexMetadata
 {
     private System.Diagnostics.Process? child;
+    private Task stderr = Task.CompletedTask;
     private readonly ClientWebSocket socket = new();
     private readonly SemaphoreSlim writer = new(1, 1);
     private readonly CancellationTokenSource lifetime = new();
@@ -27,9 +28,9 @@ internal sealed class CodexLiveConnection(string? liteHome = null) : ICodexMetad
     {
         if (endpoint == "stdio")
         {
-            child = CodexAppServer.StartProcess(liteHome ?? throw new IOException("缺少 Lite 数据目录。"));
-            child.BeginErrorReadLine();
-            reader = ReadLinesAsync(child.StandardOutput, lifetime.Token);
+            child = CodexAppServer.StartProcess(home ?? throw new IOException("缺少 Codex 数据目录。"), background);
+            stderr = CodexAppServer.DrainAsync(child.StandardError);
+            reader = ReadLinesAsync(child.StandardOutput.BaseStream, lifetime.Token);
         }
         else await OpenSocketAsync(endpoint, ct);
         await CallAsync("initialize", new { clientInfo = CodexAppServer.ClientInfo,
@@ -195,12 +196,54 @@ internal sealed class CodexLiveConnection(string? liteHome = null) : ICodexMetad
             reply.TrySetResult(value);
     }
 
-    private async Task ReadLinesAsync(StreamReader output, CancellationToken ct)
+    // A stdio line, like a WebSocket frame, may contain hundreds of MiB of history.
+    // Drain an oversized reply through its newline without losing the next event.
+    internal static async Task ReadFramesAsync(Stream output, Action<JsonNode> receive, Action<long> overflow,
+        CancellationToken ct, int maxBytes = Frames.MaxBytes)
+    {
+        byte[] buffer = new byte[32 * 1024];
+        using var frame = new MemoryStream();
+        long? skip = null;
+        int read;
+        while ((read = await output.ReadAsync(buffer, ct)) > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            for (int offset = 0; offset < read;)
+            {
+                int newline = Array.IndexOf(buffer, (byte)'\n', offset, read - offset);
+                int count = (newline < 0 ? read : newline) - offset;
+                if (skip is null)
+                {
+                    if (frame.Length + count > maxBytes)
+                    {
+                        frame.Write(buffer, offset, maxBytes - (int)frame.Length);
+                        if (!TryReadResultId(frame.GetBuffer().AsSpan(0, (int)frame.Length), out var id))
+                            throw new IOException("无法识别超大的 Codex 本机事件。");
+                        skip = id;
+                    }
+                    else frame.Write(buffer, offset, count);
+                }
+                if (newline < 0) break;
+                if (skip is long request) overflow(request);
+                else if (frame.Length != 0)
+                    receive(JsonNode.Parse(frame.GetBuffer().AsSpan(0, (int)frame.Length)) ?? throw new IOException("Codex CLI 返回了空消息。"));
+                skip = null;
+                frame.SetLength(0);
+                if (frame.Capacity > 4 * 1024 * 1024) frame.Capacity = 0;
+                offset = newline + 1;
+            }
+        }
+    }
+
+    private async Task ReadLinesAsync(Stream output, CancellationToken ct)
     {
         try
         {
-            while (await output.ReadLineAsync(ct) is { } line)
-                Dispatch(JsonNode.Parse(line) ?? throw new IOException("Codex CLI 返回了空消息。"));
+            await ReadFramesAsync(output, Dispatch, id =>
+            {
+                ConnectionDiagnostics.Record("codex", "oversize-result", TraceId);
+                if (pending.TryGetValue(id, out var waiting)) waiting.TrySetException(new CodexHistoryPageTooLargeException());
+            }, ct);
             throw new IOException("Codex CLI 已退出。");
         }
         catch (Exception ex)
@@ -208,7 +251,7 @@ internal sealed class CodexLiveConnection(string? liteHome = null) : ICodexMetad
             foreach (var reply in pending.Values) reply.TrySetException(new IOException("Codex CLI 已断开。", ex));
             if (!ct.IsCancellationRequested)
             {
-                ConnectionDiagnostics.Record("codex-lite", "reader-failed", TraceId, error: ex);
+                ConnectionDiagnostics.Record(background ? "codex" : "codex-lite", "reader-failed", TraceId, error: ex);
                 Faulted?.Invoke(ex.Message);
             }
         }
@@ -218,15 +261,8 @@ internal sealed class CodexLiveConnection(string? liteHome = null) : ICodexMetad
     {
         lifetime.Cancel();
         socket.Abort();
-        if (reader is not null) await reader;
-        if (child is not null)
-        {
-            child.StandardInput.Close();
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            try { await child.WaitForExitAsync(deadline.Token); }
-            catch (OperationCanceledException) { if (!child.HasExited) child.Kill(true); await child.WaitForExitAsync(); }
-            child.Dispose();
-        }
+        if (child is not null) await CodexAppServer.CloseChildAsync(child, stderr, reader ?? Task.CompletedTask);
+        else if (reader is not null) await reader;
         socket.Dispose();
         lifetime.Dispose();
         writer.Dispose();

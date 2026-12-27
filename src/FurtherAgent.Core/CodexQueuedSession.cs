@@ -3,7 +3,8 @@ using System.Text.Json.Nodes;
 
 namespace FurtherAgent.Core;
 
-// A desktop without a live control channel only exposes saved history. Never submit through its queue.
+// Passive view of persisted activity, including items other clients queued.
+// Nothing in this reader resumes a thread or submits a message.
 internal sealed class CodexQueuedSession : IAsyncDisposable
 {
     private readonly string id;
@@ -16,27 +17,33 @@ internal sealed class CodexQueuedSession : IAsyncDisposable
     private readonly Task watcher;
     private volatile bool observed;
     private volatile SessionView view;
-    private CodexQueuedHistory history;
+    private volatile CodexQueuedHistory history;
+    private readonly Func<Initial, SessionView>? project;
+    private volatile bool paused;
+    private int generation;
+    private int lastPublishedGeneration;
     private readonly HashSet<string> completedTurns = new(StringComparer.Ordinal);
     private readonly HashSet<string> observedActiveTurns = new(StringComparer.Ordinal);
     private int refreshRequested;
 
     public SessionView View => view;
+    internal CodexQueuedHistory History => history;
 
     internal sealed record Initial(SessionView View, CodexQueuedHistory History);
 
     public CodexQueuedSession(Initial initial, Func<CancellationToken, Task<ICodexMetadata>> open, Action<SessionView> changed,
-        Action<SessionCompletion>? completed = null)
+        Action<SessionCompletion>? completed = null, Func<Initial, SessionView>? project = null)
     {
         id = initial.View.Id;
-        view = initial.View;
+        this.project = project;
+        view = project?.Invoke(initial) ?? initial.View;
         history = initial.History;
         foreach (var turn in history.Turns.Where(t => TurnState(t) == "completed"))
             if (CodexQueuedHistory.TurnId(turn) is { Length: > 0 } turnId) completedTurns.Add(turnId);
         this.open = open;
         this.changed = changed;
         this.completed = completed;
-        refreshRequested = history.HasOlder ? 1 : 0;
+        refreshRequested = history.HasOlder || history.NeedsDetails ? 1 : 0;
         watcher = WatchAsync(lifetime.Token);
     }
 
@@ -50,7 +57,7 @@ internal sealed class CodexQueuedSession : IAsyncDisposable
         CancellationToken ct)
     {
         var thread = history.Thread;
-        var saved = CodexSavedSession.ToView(thread) with
+        var saved = CodexSavedSession.ToView(thread, history.Projected) with
         {
             Id = id,
             CanConfigure = false,
@@ -80,9 +87,11 @@ internal sealed class CodexQueuedSession : IAsyncDisposable
                 "failed" => "error",
                 "completed" => "idle",
                 "interrupted" when HasTerminalTime(latest) => "interrupted",
+                "interrupted" or "inProgress" when runtime != "idle" &&
+                    history.Lifecycle.Read(thread, CodexQueuedHistory.TurnId(latest)) is { } state => state,
                 "inProgress" or "interrupted" when HasFinalAnswer(latest) => "idle",
                 "inProgress" when runtime != "idle" && !HasTerminalTime(latest) => "active",
-                "interrupted" when runtime != "idle" => CodexSavedSession.LastLifecycle(thread, CodexQueuedHistory.TurnId(latest)) ?? "readOnly",
+                "interrupted" when runtime != "idle" => "readOnly",
                 _ => "idle"
             }
         };
@@ -117,10 +126,18 @@ internal sealed class CodexQueuedSession : IAsyncDisposable
         Signal();
     }
 
+    public void Pause(bool value)
+    {
+        paused = value;
+        Interlocked.Increment(ref generation);
+        if (!value) Interlocked.Exchange(ref refreshRequested, 1);
+        Signal();
+    }
+
     public SessionView AttachCached(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (Interlocked.Exchange(ref refreshRequested, 1) == 0) Signal();
+        if (Interlocked.CompareExchange(ref refreshRequested, 1, 0) == 0) Signal();
         return view;
     }
 
@@ -138,12 +155,15 @@ internal sealed class CodexQueuedSession : IAsyncDisposable
 
     private async Task WatchAsync(CancellationToken ct)
     {
+        ICodexMetadata? server = null;
         try
         {
             while (true)
             {
-                if (Volatile.Read(ref refreshRequested) == 0 && !ShouldWatch())
+                ct.ThrowIfCancellationRequested();
+                if (paused || Volatile.Read(ref refreshRequested) == 0 && !ShouldWatch())
                 {
+                    if (server is not null) { await server.DisposeAsync(); server = null; }
                     await wake.WaitAsync(ct);
                     continue;
                 }
@@ -151,25 +171,35 @@ internal sealed class CodexQueuedSession : IAsyncDisposable
                 // A switch requests a fresh snapshot, but the attach reply carries
                 // the cached one immediately. Coalesce switches during one read.
                 if (Volatile.Read(ref refreshRequested) == 0)
-                    await wake.WaitAsync(TimeSpan.FromSeconds(observed ? 5 : 15), ct);
+                    await wake.WaitAsync(TimeSpan.FromSeconds(!observed ? 15 : project is null ? 5 : view.Status == "active" ? 2 : 4), ct);
                 else
                     await Task.Delay(TimeSpan.FromMilliseconds(250), ct);
-                bool requested = Volatile.Read(ref refreshRequested) != 0;
+                int revision = Volatile.Read(ref generation);
+                // 0 idle, 1 requested, 2 already being served. Concurrent cached
+                // attaches coalesce, but a new ownership generation forces a fresh read.
+                bool requested = Interlocked.CompareExchange(ref refreshRequested, 2, 1) == 1;
                 try
                 {
-                    if (!requested && !ShouldWatch()) continue;
-                    await using var server = await open(ct);
+                    if (paused || !requested && !ShouldWatch()) continue;
+                    server ??= await open(ct);
                     var nextHistory = await history.RefreshAsync(server, id, ct);
                     var next = await ReadSnapshotAsync(server, id, nextHistory, ct);
+                    if (paused || revision != Volatile.Read(ref generation)) continue;
                     lock (gate)
                     {
                         string lastTurn = CodexQueuedHistory.TurnId(history.Turns.LastOrDefault());
                         history = next.History;
-                        PublishSnapshotLocked(next, lastTurn);
+                        PublishSnapshotLocked(next, lastTurn, revision != lastPublishedGeneration);
+                        lastPublishedGeneration = revision;
+                        if (observed && history.MoreDetails) Interlocked.Exchange(ref refreshRequested, 1);
                     }
                 }
-                catch (Exception ex) when (!ct.IsCancellationRequested && ex is (IOException or OperationCanceledException or JsonException))
+                catch (Exception ex) when (!ct.IsCancellationRequested && ex is (IOException or OperationCanceledException or JsonException or
+                    TimeoutException or InvalidOperationException or System.ComponentModel.Win32Exception))
                 {
+                    if (server is not null) { await server.DisposeAsync(); server = null; }
+                    if (paused || revision != Volatile.Read(ref generation)) continue;
+                    ConnectionDiagnostics.Record("codex", "history-refresh-failed", 0, error: ex);
                     lock (gate)
                     {
                         PublishLocked(view with { StatusDetail = ShouldWatch()
@@ -179,16 +209,21 @@ internal sealed class CodexQueuedSession : IAsyncDisposable
                 }
                 finally
                 {
-                    if (requested) Volatile.Write(ref refreshRequested, 0);
+                    if (requested) Interlocked.CompareExchange(ref refreshRequested, 0, 2);
+                    // A background monitor reuses its stateless reader only while
+                    // observed. The legacy metadata factory returns one-shot clients.
+                    if (project is null && server is not null) { await server.DisposeAsync(); server = null; }
                 }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        finally { if (server is not null) await server.DisposeAsync(); }
     }
 
-    private void PublishSnapshotLocked(Initial next, string previousLastTurnId)
+    private void PublishSnapshotLocked(Initial next, string previousLastTurnId, bool force)
     {
         var notices = new List<SessionCompletion>();
+        var presentation = project?.Invoke(next) ?? next.View;
         var latestTurn = next.History.Turns.LastOrDefault();
         string lastTurnId = CodexQueuedHistory.TurnId(latestTurn);
         if (observed && lastTurnId.Length > 0 &&
@@ -199,7 +234,8 @@ internal sealed class CodexQueuedSession : IAsyncDisposable
         {
             string status = TurnState(turn);
             string turnId = CodexQueuedHistory.TurnId(turn);
-            if (status is "completed" or "failed" || HasTerminalTime(turn) || HasFinalAnswer(turn))
+            if (status is "completed" or "failed" || HasTerminalTime(turn) ||
+                HasFinalAnswer(turn) && (turnId != lastTurnId || next.View.Status != "active"))
             {
                 observedActiveTurns.Remove(turnId);
             }
@@ -207,12 +243,13 @@ internal sealed class CodexQueuedSession : IAsyncDisposable
                 next.History.ExpandedOlderTurns?.Contains(turnId) != true)
                 notices.Add(new($"codex:{id}:{turnId}", id, next.View.Title, turnId));
         }
-        observedActiveTurns.RemoveWhere(turnId => turnId != lastTurnId || next.View.Status is not ("active" or "readOnly"));
-        PublishLocked(next.View);
+        observedActiveTurns.RemoveWhere(turnId => turnId != lastTurnId ||
+            next.View.Status is not ("active" or "readOnly") || presentation.Status == "interrupted");
+        PublishLocked(presentation, force);
         foreach (var notice in notices) completed?.Invoke(notice);
     }
 
-    private void PublishLocked(SessionView next)
+    private void PublishLocked(SessionView next, bool force = false)
     {
         var previous = view;
         next = next with
@@ -221,7 +258,7 @@ internal sealed class CodexQueuedSession : IAsyncDisposable
             Messages = previous.Messages.SequenceEqual(next.Messages) ? previous.Messages : next.Messages
         };
         view = next;
-        if (previous != next) changed(next);
+        if (previous != next || force) changed(next);
     }
 
     public async ValueTask DisposeAsync()

@@ -5,8 +5,8 @@ using System.Text.Json.Nodes;
 
 namespace FurtherAgent.Core;
 
-// Live App Server or desktop IPC. Stored sessions without a live owner are read-only.
-// Never starts a second writer or edits Codex history/configuration directly.
+// Prefer an explicitly shared owner, then desktop IPC, then the native background
+// adapter. No path overwrites a writer lock or edits Codex history/configuration.
 public sealed class CodexDesktopAdapter : IAgentAdapter
 {
     private const string DesktopPipeName = "codex-ipc";
@@ -24,8 +24,8 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     private readonly HashSet<string> submittedQuestions = [];
     private Task? reader;
     private TaskCompletionSource<SessionView>? snapshot;
-    private SessionView? savedView;
-    private volatile CodexQueuedSession? savedQueue;
+    private volatile CodexBackgroundSession? background;
+    private string? sharedEndpoint;
     private CodexLiveSession? live;
     private string? loginId;
     private volatile bool observed = true;
@@ -40,18 +40,19 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     private CodexDesktopAdapter(string directory, CodexLiteCatalog catalog) : this(directory) => lite = catalog;
     public AgentInfo Info => lite is not null
         ? new("codex", "Codex Lite", true, "独立 CLI 会话", true, true, CanWorkspaces: true, DedicatedChat: true, CanReportFailures: true)
-        : new("codex", "Codex 桌面", true, "桌面实时接口 · 支持远程工作空间和空会话", true, true, CanWorkspaces: true);
+        : new("codex", "Codex 桌面", true, "普通启动即可接入 · 支持工作空间、原会话和新会话", true, true, CanWorkspaces: true);
     public event Action<SessionView>? Changed;
     public event Action<string>? Faulted;
     public event Action<SessionCompletion>? Completed;
     public event Action<SessionFailure>? Failed;
-    internal bool ReportsCompletion => live is not null || savedQueue is not null;
+    internal bool ReportsCompletion => live is not null || background is not null;
+    internal bool HasSharedSubscription => lite is null && live is not null;
     internal CodexLiteCatalog? LiteCatalog => lite;
     internal bool ReadyForLiteReset => lite is not null && live?.ReadyForReset == true;
     public void SetObserved(bool value)
     {
         observed = value;
-        savedQueue?.SetObserved(value);
+        background?.SetObserved(value);
         live?.SetObserved(value);
     }
     public CodexDesktopAdapter(string? codexHome = null) => home = codexHome ??
@@ -78,6 +79,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
             {
                 await using var server = await CodexAppServer.OpenAsync(home, deadline.Token);
                 sessions = await CodexSessionCatalog.ReadNativeAsync(server, internalIds, deadline.Token);
+                sessions = await CodexSessionCatalog.IncludeEmptyAsync(server, home, sessions, internalIds, deadline.Token);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested && ex is (IOException or UnauthorizedAccessException or
                 System.ComponentModel.Win32Exception or JsonException or InvalidOperationException or OperationCanceledException)) { }
@@ -145,18 +147,22 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         if (lite is not null && !lite.Sessions().Any(s => s.Id == id))
             throw new IOException("此对话已重置，请重新选择工作区。");
         var endpoint = lite is null ? CodexSharedDesktop.Endpoint(home) : "stdio";
-        // A connected owner can outlive its desktop launcher. Never attach a
-        // second transport to a thread while the original connection is healthy.
+        if (background is { } existing)
+        {
+            if (existing.View.Id == id && (existing.Writing || string.IsNullOrWhiteSpace(endpoint) && IsDesktopPipeMissing()))
+                return existing.AttachCached(ct);
+            if (existing.Writing) throw new IOException("当前会话仍在运行，请等待任务结束。");
+            background = null;
+            await existing.DisposeAsync();
+        }
         if (live is not null && lite is null && sessionId == id)
-            return await live.AttachAsync(endpoint ?? "", ct);
+        {
+            if (endpoint == sharedEndpoint || !live.ReadyForRelease)
+                return await live.AttachAsync(sharedEndpoint!, ct);
+            await ReleaseSharedAsync();
+        }
         if (!string.IsNullOrWhiteSpace(endpoint))
         {
-            if (savedQueue is { } monitor)
-            {
-                savedQueue = null;
-                await monitor.DisposeAsync();
-                lock (gate) savedView = null;
-            }
             string? currentLogin = lite is null ? null : CodexLiteLogin.Prepare(home);
             if (live is not null && (sessionId != id || (loginId != currentLogin && live.ReadyForReset)))
             {
@@ -165,7 +171,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
             }
             if (live is not null) return await live.AttachAsync(endpoint, ct);
             var connected = new CodexLiveSession(id, lite is null ? null : home);
-            connected.Changed += view => Changed?.Invoke(view);
+            connected.Changed += view => { if (ReferenceEquals(live, connected)) Changed?.Invoke(view); };
             connected.Faulted += error => { if (ReferenceEquals(live, connected)) Faulted?.Invoke(error); };
             connected.Completed += completion => Completed?.Invoke(completion);
             if (lite is not null) connected.Failed += failure => Failed?.Invoke(failure);
@@ -176,31 +182,23 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
                 var view = await connected.AttachAsync(endpoint, ct);
                 sessionId = id;
                 loginId = currentLogin;
+                if (lite is null) sharedEndpoint = endpoint;
                 return view;
             }
             catch { live = null; await connected.DisposeAsync(); throw; }
         }
-        if (savedQueue is { } existing && existing.View.Id == id) return existing.AttachCached(ct);
         try { await ConnectAsync(ct); }
         catch (DesktopPipeUnavailable) when (OperatingSystem.IsWindows())
         {
-            await using var server = await CodexAppServer.OpenAsync(home, ct);
-            var seed = await CodexQueuedSession.ReadInitialAsync(server, id, ct);
-            var view = seed.View;
-            ct.ThrowIfCancellationRequested();
-            var previous = savedQueue;
-            savedQueue = null;
-            if (previous is not null) await previous.DisposeAsync();
-            lock (gate) savedView = view;
-            var queue = new CodexQueuedSession(seed, OpenMetadataAsync, snapshot => Changed?.Invoke(snapshot), completion => Completed?.Invoke(completion));
-            savedQueue = queue;
-            queue.SetObserved(observed);
-            return view;
+            var session = await CodexBackgroundSession.OpenAsync(home, id, ct);
+            session.Changed += view => { if (ReferenceEquals(background, session)) Changed?.Invoke(view); };
+            session.Completed += completion => Completed?.Invoke(completion);
+            session.Faulted += error => { if (ReferenceEquals(background, session)) Faulted?.Invoke(error); };
+            background = session;
+            sessionId = id;
+            session.SetObserved(observed);
+            return session.View;
         }
-        var disabled = savedQueue;
-        savedQueue = null;
-        if (disabled is not null) await disabled.DisposeAsync();
-        lock (gate) savedView = null;
         string discoveredOwner = await CodexThreadActivation.ActivateAsync(id, CodexThreadActivation.Open, async token =>
         {
             var discovered = await RequestAsync("thread-owner-discovery", new { hostId = "local", conversationId = id },
@@ -224,7 +222,24 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         catch (TimeoutException) { throw new IOException("桌面会话已打开，但未及时收到快照，请稍后重新选择该会话。"); }
     }
 
-    private async Task<ICodexMetadata> OpenMetadataAsync(CancellationToken ct) => await CodexAppServer.OpenAsync(home, ct);
+    private async Task ReleaseSharedAsync()
+    {
+        if (live is not { } subscription || lite is not null) return;
+        live = null;
+        sharedEndpoint = null;
+        await subscription.UnsubscribeAsync();
+        await subscription.DisposeAsync();
+    }
+
+    // Serialized with controller mutations by SharedAgentHub.Entry. A surviving
+    // WebSocket alone does not mean that the launched desktop still uses it.
+    internal async Task CheckSharedOwnerAsync(CancellationToken ct)
+    {
+        if (!HasSharedSubscription || !live!.ReadyForRelease ||
+            observed && sharedEndpoint == CodexSharedDesktop.Endpoint(home)) return;
+        await ReleaseSharedAsync();
+        if (observed && sessionId is { } id) Changed?.Invoke(await AttachAsync(id, ct));
+    }
 
     private Task FollowAsync(bool following, CancellationToken ct) => WriteAsync(Json.Node(new
     {
@@ -314,27 +329,11 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     public async Task<AgentSettings> SettingsAsync(CancellationToken ct)
     {
         if (live is { } liveSession) return await liveSession.SettingsAsync(ct);
+        if (background is { } local) return await local.SettingsAsync(ct);
         JsonNode? value;
-        SessionView? stored;
         lock (gate)
         {
-            stored = savedQueue?.View ?? savedView;
             value = state?.DeepClone();
-        }
-        if (stored is not null)
-        {
-            await using var server = await CodexAppServer.OpenAsync(home, ct);
-            var thread = await server.CallAsync("thread/read", new { threadId = Guid.Parse(stored.Id).ToString("D"), includeTurns = false }, ct);
-            var info = thread["thread"];
-            string storedModel = Text(info?["model"]), storedProvider = Text(info?["modelProvider"]);
-            List<ModelOption> catalog = [];
-            string? storedUsage = null;
-            try { catalog = await CodexSettingsCatalog.ModelsAsync(server, storedProvider, ct); }
-            catch (Exception ex) when (!ct.IsCancellationRequested && ex is (IOException or OperationCanceledException)) { }
-            try { storedUsage = CodexSettingsCatalog.Usage(await server.CallAsync("account/rateLimits/read", new { }, ct)); }
-            catch (Exception ex) when (!ct.IsCancellationRequested && ex is (IOException or OperationCanceledException)) { }
-            return new(storedModel, storedProvider, stored.Mode ?? "default", catalog, false, false,
-                "无法修改模型，请在接入端启用 Codex 实时共享。", Text(info?["reasoningEffort"]), Usage: storedUsage);
         }
         if (value is null) throw new IOException("请先打开会话。");
         string model = Text(value["latestCollaborationMode"]?["settings"]?["model"] ?? value["latestModel"]);
@@ -356,6 +355,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     public async Task ConfigureAsync(string model, string provider, string mode, string? reasoningEffort, CancellationToken ct)
     {
         if (live is { } liveSession) { await liveSession.ConfigureAsync(model, provider, mode, reasoningEffort, ct); return; }
+        if (background is { } local) { await local.MutateAsync(s => s.ConfigureAsync(model, provider, mode, reasoningEffort, ct), ct); return; }
         lock (gate) _ = RequireLiveState();
         reasoningEffort = string.IsNullOrWhiteSpace(reasoningEffort) ? null : reasoningEffort.Trim();
         await using var metadata = await CodexAppServer.OpenAsync(home, ct);
@@ -387,6 +387,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     public async Task ConfigurePermissionsAsync(string permission, CancellationToken ct)
     {
         if (live is { } liveSession) { await liveSession.ConfigurePermissionsAsync(permission, ct); return; }
+        if (background is { } local) { await local.MutateAsync(s => s.ConfigurePermissionsAsync(permission, ct), ct); return; }
         var settings = CodexPermissions.Build(permission);
         string id;
         lock (gate)
@@ -413,6 +414,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         if (string.IsNullOrWhiteSpace(text) || text.Length > 100000) throw new ArgumentException("消息不能为空或超过 100000 字符。");
         await RefreshLiteLoginAsync(ct);
         if (live is { } liveSession) { await liveSession.SendAsync(text, ct, questionReply); return; }
+        if (background is { } local) { await local.MutateAsync(s => s.SendAsync(text, ct, questionReply), ct); return; }
         SessionView view;
         lock (gate) view = ToView(RequireLiveState());
         var request = CodexMessageSubmission.Build(view, text, questionReply);
@@ -424,6 +426,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     public async Task InterruptAsync(CancellationToken ct)
     {
         if (live is { } liveSession) { await liveSession.InterruptAsync(ct); return; }
+        if (background is { } local) { await local.MutateAsync(s => s.InterruptAsync(ct), ct, requireLive: true); return; }
         SessionView view;
         lock (gate) view = ToView(RequireLiveState());
         if (view.Status != "active" || view.TurnId is null) throw new IOException("没有可停止的活动任务。");
@@ -433,6 +436,13 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     {
         if (requestId.StartsWith("codex-recovery:", StringComparison.Ordinal)) await RefreshLiteLoginAsync(ct);
         if (live is { } liveSession) { await liveSession.RespondAsync(requestId, decision, response, ct); return; }
+        if (background is { } local)
+        {
+            await local.MutateAsync(s => s.RespondAsync(requestId, decision, response, ct), ct,
+                requireLive: !requestId.StartsWith("codex-recovery:", StringComparison.Ordinal) &&
+                    !requestId.StartsWith("codex-async:", StringComparison.Ordinal));
+            return;
+        }
         lock (gate) _ = RequireLiveState();
         if (requestId.StartsWith("codex-recovery:", StringComparison.Ordinal))
         {
@@ -492,8 +502,6 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     }
     private JsonNode RequireLiveState()
     {
-        if (savedQueue is not null) throw new IOException("无法直连 Codex，请在接入端启用实时共享。");
-        if (savedView is { } view) throw new IOException(view.StatusDetail ?? "当前会话仅可查看已保存的历史。");
         return state ?? throw new IOException("请先选择会话。");
     }
 
@@ -568,9 +576,9 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         lifetime.Cancel(); pipe.Dispose();
         if (reader is not null) await reader;
         if (live is { } liveSession) await liveSession.DisposeAsync();
-        var queue = savedQueue;
-        savedQueue = null;
-        if (queue is not null) await queue.DisposeAsync();
+        var local = background;
+        background = null;
+        if (local is not null) await local.DisposeAsync();
     }
 }
 

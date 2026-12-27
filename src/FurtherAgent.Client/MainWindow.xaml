@@ -120,7 +120,7 @@
        <TextBlock Text="DSH 桌面程序路径（后台模式使用其匹配运行时）" Foreground="{DynamicResource Brush77847B}"/><DockPanel><Button DockPanel.Dock="Right" Content="选择程序…" Click="ChooseDshExecutable_Click"/><TextBox x:Name="DshExecutable" ToolTip="DeepSeek Harness.exe 的完整路径"/></DockPanel><TextBlock x:Name="DshExecutableHint" TextWrapping="Wrap" Foreground="{DynamicResource Brush77847B}"/>
        <WrapPanel>
         <Button x:Name="ShareButton" Content="开启共享" Click="Share_Click" HorizontalAlignment="Left"/>
-        <Button x:Name="StartLiveCodex" Content="启动实时 Codex" Click="StartLiveCodex_Click" ToolTip="用同一个 App Server 启动 Codex 桌面，以便直接追加、停止和切换模型">
+        <Button x:Name="StartLiveCodex" Content="启动实时 Codex（可选）" Click="StartLiveCodex_Click" ToolTip="平时直接开启共享即可。需要同时操作桌面已打开的会话时，再用此入口启动 Codex。">
          <Button.Style><Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
           <Setter Property="Visibility" Value="Collapsed"/>
           <Style.Triggers><DataTrigger Binding="{Binding SelectedIndex, ElementName=LocalBackend}" Value="0"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers>

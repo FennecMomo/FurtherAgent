@@ -98,7 +98,7 @@ try {
         }
         if (!$server) { throw "本机端口 $Port 已被其他进程占用，未接管该进程。" }
     } else {
-        $server = Start-Process -FilePath $codex -ArgumentList @('app-server', '--listen', $endpoint) `
+        $server = Start-Process -FilePath $codex -ArgumentList @('app-server', '--listen', $endpoint, '-c', 'thread_unload_delay_secs=0') `
             -WorkingDirectory $desktopDirectory -WindowStyle Hidden -PassThru `
             -RedirectStandardOutput "$logPrefix.out.log" -RedirectStandardError "$logPrefix.error.log"
         $startedHere = $true
@@ -142,7 +142,7 @@ try {
     Write-Output "Codex 共享 App Server 已就绪。地址 $endpoint，进程 ID $($server.Id)，日志 $logPrefix.error.log"
     if ($agentExecutableName -eq 'FurtherAgent.Client.exe') {
         $agentProcess = Start-Interactive $furtherAgent @{
-            FURTHERAGENT_CODEX_APP_SERVER_WS_URL = $endpoint
+            FURTHERAGENT_CODEX_APP_SERVER_WS_URL = $null
             FURTHERAGENT_CODEX_APP_SERVER_TOKEN_FILE = $null
         }
         $agentProcess.Dispose()
@@ -153,7 +153,8 @@ try {
         $savedTokenFile = $env:FURTHERAGENT_CODEX_APP_SERVER_TOKEN_FILE
         try {
             $env:FURTHERAGENT_BACKEND = 'codex'
-            $env:FURTHERAGENT_CODEX_APP_SERVER_WS_URL = $endpoint
+            # Follow desktop.json so a later ordinary desktop cannot inherit a stale server.
+            $env:FURTHERAGENT_CODEX_APP_SERVER_WS_URL = $null
             $env:FURTHERAGENT_CODEX_APP_SERVER_TOKEN_FILE = $null
             $headless = Start-Process -FilePath $furtherAgent -WorkingDirectory (Split-Path $furtherAgent -Parent) `
                 -WindowStyle Hidden -PassThru -RedirectStandardOutput "$logPrefix.host.log" -RedirectStandardError "$logPrefix.host-error.log"

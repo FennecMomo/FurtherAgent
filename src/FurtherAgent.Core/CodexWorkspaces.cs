@@ -107,7 +107,7 @@ internal sealed class CodexWorkspaces(string home, Func<CancellationToken, Task<
         {
             var project = await EnsureAsync(server, await ListAsync(server, ct), cwd, ct);
             await SaveAsync(file, record); // Pending marker is durable before issuing the non-idempotent request.
-            var created = await server.CallAsync("thread/start", new { cwd, projectId = project.Id, ephemeral = false, historyMode = "legacy" }, ct);
+            var created = await server.CallAsync("thread/start", new { cwd, projectId = project.Id, ephemeral = false }, ct);
             record["threadId"] = created["thread"]!["id"]!.ToString();
             await SaveAsync(file, record); // Even cancellation after a successful reply must preserve the ID.
         }

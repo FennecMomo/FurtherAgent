@@ -37,6 +37,14 @@ internal static class WorkspaceChecks
             var recovered = await new CodexWorkspaces(root, _ => Task.FromResult<ICodexMetadata>(metadata)).CreateAsync(id, "空会话", added.Path, default);
             check(first.Id == recovered.Id && first.Cwd == added.Path && metadata.Starts == 1, "retry after restart reuses persisted thread ID and cwd");
             check(metadata.LastStart?["projectId"]?.ToString() == added.Id && metadata.LastStart?["ephemeral"]?.GetValue<bool>() == false && metadata.Turns == 0, "empty thread persists project membership without starting a turn");
+            var visible = await CodexSessionCatalog.IncludeEmptyAsync(metadata, root, [], new HashSet<string>(), default);
+            check(visible is [{ Title: "空会话" }] && visible[0].Id == first.Id && metadata.Turns == 0,
+                "a verified empty FurtherAgent thread remains visible before Codex lists its first user message");
+            var hidden = await CodexSessionCatalog.IncludeEmptyAsync(metadata, root, [], new HashSet<string> { first.Id }, default);
+            check(hidden.Count == 0, "creation receipts do not override hidden or internal sessions");
+            metadata.Threads[first.Id]["preview"] = "original";
+            check((await CodexSessionCatalog.IncludeEmptyAsync(metadata, root, [], new HashSet<string>(), default)).Count == 0,
+                "a nonempty thread omitted by Codex is not restored from a stale creation receipt");
             bool rejectedChange = false;
             try { await service.CreateAsync(id, "changed", root, default); } catch (IOException) { rejectedChange = true; }
             check(rejectedChange && metadata.Starts == 1, "request ID rejects changed title or workspace");
@@ -85,7 +93,11 @@ internal static class WorkspaceChecks
                 return Task.FromResult(Json.Node(new { thread }));
             }
             if (method == "thread/name/set")
-            { if (FailNaming) throw new IOException("naming failed"); return Task.FromResult(Json.Node(new { })); }
+            {
+                if (FailNaming) throw new IOException("naming failed");
+                Threads[a["threadId"]!.ToString()]["name"] = a["name"]!.ToString();
+                return Task.FromResult(Json.Node(new { }));
+            }
             if (method == "thread/read") return Task.FromResult(Json.Node(new { thread = Threads[a["threadId"]!.ToString()] }));
             if (method == "turn/start") Turns++;
             throw new InvalidOperationException(method);
