@@ -18,7 +18,7 @@ setlocal
 set "CODEX_HOME=%LOCALAPPDATA%\FurtherAgent\Lite\codex"
 if not exist "%CODEX_HOME%" mkdir "%CODEX_HOME%"
 if exist "%CODEX_HOME%\.desktop-login-id" (
-    echo The shared login is still linked. Finish disconnecting it before signing in independently.
+    echo Shared login data remains. Finish disconnecting it before signing in independently.
     goto error
 )
 "%FURTHERAGENT_CODEX_EXECUTABLE%" login status

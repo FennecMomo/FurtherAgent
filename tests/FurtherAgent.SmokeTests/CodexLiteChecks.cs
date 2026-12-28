@@ -23,7 +23,7 @@ internal static class CodexLiteChecks
             // These offline session tests never use marketplace plugins.
             Directory.CreateDirectory(home);
             File.WriteAllText(Path.Combine(home, "config.toml"), "[features]\nplugins = false\n");
-            if (OperatingSystem.IsWindows()) LoginLinks(root, check);
+            if (OperatingSystem.IsWindows()) await LoginSnapshots(root, check, ct);
             SessionInfo one;
             await using (var adapter = CodexDesktopAdapter.Lite(home))
             {
@@ -87,7 +87,7 @@ internal static class CodexLiteChecks
         }
     }
 
-    private static void LoginLinks(string root, Action<bool, string> check)
+    private static async Task LoginSnapshots(string root, Action<bool, string> check, CancellationToken ct)
     {
         string owner = Directory.CreateDirectory(Path.Combine(root, "desktop")).FullName;
         string follower = Directory.CreateDirectory(Path.Combine(root, "lite-login")).FullName;
@@ -97,28 +97,95 @@ internal static class CodexLiteChecks
             try { action(); return false; }
             catch (IOException) { return true; }
         }
-        File.WriteAllText(file, "sample");
+        static string Login(string name)
+        {
+            string claims = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(
+                $$$"""{"email":"{{{name}}}@example.invalid","https://api.openai.com/auth":{"chatgpt_account_id":"{{{name}}}","chatgpt_plan_type":"plus"}}"""))
+                .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            string jwt = $"e30.{claims}.test";
+            return System.Text.Json.JsonSerializer.Serialize(new { auth_mode = "chatgpt", tokens = new
+                { access_token = jwt, id_token = jwt, account_id = name, refresh_token = "desktop-only" },
+                last_refresh = "2026-12-28T00:00:00Z" });
+        }
+        string state = Path.Combine(follower, ".desktop-login-id");
+        string first = Login("sample"), second = Login("change");
+        File.WriteAllText(file, first);
         File.WriteAllText(link, "independent");
         check(CodexLiteLogin.Prepare(follower) is null && Rejected(() => CodexLiteLogin.Bind(owner, follower)) &&
             File.ReadAllText(link) == "independent", "unrelated profiles and independent Lite logins are left untouched");
         File.Move(link, link + ".orig");
+        check(Rejected(() => CodexLiteLogin.Bind(owner, owner)) && File.ReadAllText(file) == first,
+            "a shared directory can never replace the desktop file");
+        string originalId = CodexLiteLogin.Identity(file);
+        if (!CreateHardLink(link, file, IntPtr.Zero)) throw new IOException("Cannot create legacy fixture");
+        File.WriteAllText(state, originalId);
         var initial = CodexLiteLogin.Bind(owner, follower);
-        File.WriteAllText(file, "change");
-        check(File.ReadAllText(link) == "change" && CodexLiteLogin.Bind(owner, follower) == initial,
-            "shared login follows the same NTFS file without making a credential copy");
+        check(CodexLiteLogin.Identity(link) != originalId && CodexLiteLogin.Identity(file) == originalId &&
+            File.ReadAllText(file) == first && !File.ReadAllText(link).Contains("desktop-only") &&
+            !File.ReadAllText(state).Contains("sample"), "migration detaches only Lite and excludes desktop refresh credentials");
+        check(CodexLiteLogin.Bind(owner, follower) == initial, "unchanged login does not restart the CLI");
+        File.WriteAllText(Path.Combine(follower, "config.toml"), "[features]\nplugins = false\n");
+        var start = new System.Diagnostics.ProcessStartInfo(CodexAppServer.FindExecutable(), "login status")
+        {
+            CreateNoWindow = true, UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true
+        };
+        start.Environment["CODEX_HOME"] = follower;
+        start.Environment.Remove("OPENAI_API_KEY");
+        start.Environment.Remove("CODEX_API_KEY");
+        using (var cli = System.Diagnostics.Process.Start(start)!)
+        {
+            var stderr = cli.StandardError.ReadToEndAsync(ct);
+            var stdout = cli.StandardOutput.ReadToEndAsync(ct);
+            await cli.WaitForExitAsync(ct);
+            check(cli.ExitCode == 0 && (await stderr + await stdout).Contains("ChatGPT", StringComparison.OrdinalIgnoreCase),
+                "real CLI recognizes a synthetic ChatGPT login without a refresh token");
+        }
+        File.WriteAllText(file, second);
+        check(File.ReadAllText(link).Contains("sample") && CodexLiteLogin.Bind(owner, follower) != initial &&
+            File.ReadAllText(link).Contains("change"), "in-place changes sync only at a Lite boundary");
         var previous = File.GetLastWriteTimeUtc(file);
-        File.WriteAllText(file + ".next", "rotate");
+        File.WriteAllText(file + ".next", first);
         File.SetLastWriteTimeUtc(file + ".next", previous);
         File.Move(file + ".next", file, true);
         var rotated = CodexLiteLogin.Bind(owner, follower);
-        check(initial != rotated && File.ReadAllText(link) == "rotate" && File.ReadAllText(link + ".orig") == "independent",
-            "atomic desktop login replacement rebinds Lite even with identical length and timestamps");
+        check(initial != rotated && File.ReadAllText(link).Contains("sample") && File.ReadAllText(link + ".orig") == "independent",
+            "atomic desktop login replacement updates Lite even with identical length and timestamps");
+        File.Delete(link);
+        if (!CreateHardLink(link, file, IntPtr.Zero)) throw new IOException("Cannot create legacy fixture");
+        File.WriteAllText(state, CodexLiteLogin.Identity(link));
+        File.WriteAllText(file + ".next", second);
+        File.Move(file + ".next", file, true);
+        CodexLiteLogin.Bind(owner, follower);
+        check(File.ReadAllText(link).Contains("change") && CodexLiteLogin.Identity(link) != CodexLiteLogin.Identity(file),
+            "legacy detached login migrates without relinking the new desktop account");
         File.Move(file, file + ".out");
-        check(Rejected(() => CodexLiteLogin.Bind(owner, follower)), "desktop logout blocks stale shared-login submissions");
+        check(Rejected(() => CodexLiteLogin.Bind(owner, follower)) && !File.Exists(link), "logout clears managed snapshot");
         File.Move(file + ".out", file);
+        CodexLiteLogin.Bind(owner, follower);
+        var before = File.ReadAllText(link);
+        File.WriteAllText(file, "{");
+        check(Rejected(() => CodexLiteLogin.Bind(owner, follower)) && File.ReadAllText(link) == before,
+            "a partial desktop write blocks use without publishing broken credentials");
+        File.WriteAllText(file, """{"OPENAI_API_KEY":"fixture-key","extra":"unrelated"}""");
+        CodexLiteLogin.Bind(owner, follower);
+        check(File.ReadAllText(link).Contains("fixture-key") && !File.ReadAllText(link).Contains("unrelated"),
+            "API key profiles share only the required login fields");
+        File.WriteAllText(file, second);
+        using (var held = File.Open(link, FileMode.Open, FileAccess.Read, FileShare.Read))
+            check(Rejected(() => CodexLiteLogin.Bind(owner, follower)) && File.ReadAllText(file) == second,
+                "a locked Lite file cannot block or alter desktop login");
+        CodexLiteLogin.Bind(owner, follower);
+        check(File.ReadAllText(link) == before && !Directory.EnumerateFiles(follower, "*.tmp").Any(),
+            "a failed atomic update retries cleanly without leaving temporary credentials");
+        File.WriteAllText(link, "local");
+        check(Rejected(() => CodexLiteLogin.Bind(owner, follower)) && File.ReadAllText(link) == "local" &&
+            File.ReadAllText(file) == second, "local in-place edits cannot overwrite either login");
         File.WriteAllText(link + ".local", "other");
         File.Move(link + ".local", link, true);
         check(Rejected(() => CodexLiteLogin.Bind(owner, follower)) && File.ReadAllText(link) == "other" &&
-            File.ReadAllText(file) == "rotate", "a conflicting local replacement cannot overwrite either login");
+            File.ReadAllText(file) == second, "a conflicting local replacement cannot overwrite either login");
     }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern bool CreateHardLink(string path, string existing, IntPtr security);
 }

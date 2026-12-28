@@ -1,10 +1,15 @@
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Win32.SafeHandles;
 
 namespace FurtherAgent.Core;
 
-// Opt-in for the installed Windows Lite profile only. The CLI must keep its own
-// CODEX_HOME (threads, tools, SQLite, settings). Never deserialize, copy or log auth.
+// Only the installed Windows Lite profile opts in. Desktop owns token rotation.
+// Never write to its file, share a file handle for writing, or log credentials.
 internal static class CodexLiteLogin
 {
     private static readonly object Gate = new();
@@ -14,54 +19,133 @@ internal static class CodexLiteLogin
     internal static string? Prepare(string home)
     {
         if (!OperatingSystem.IsWindows() ||
-            !string.Equals(Path.GetFullPath(home), Path.Combine(LiteRoot, "codex"), StringComparison.OrdinalIgnoreCase) ||
-            !File.Exists(Path.Combine(LiteRoot, "use-desktop-login"))) return null;
+            !string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(home)), Path.Combine(LiteRoot, "codex"),
+                StringComparison.OrdinalIgnoreCase)) return null;
+        if (!File.Exists(Path.Combine(LiteRoot, "use-desktop-login")))
+        {
+            if (File.Exists(Path.Combine(home, ".desktop-login-id")))
+                throw new IOException("请先完成 Lite 共享登录解绑，再使用独立登录。");
+            return null;
+        }
         string desktop = Environment.GetEnvironmentVariable("CODEX_HOME") ??
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
         return Bind(desktop, home);
     }
 
-    // Codex atomically replaces auth.json during sign-in/renewal. Compare NTFS
-    // identities, not timestamps. Rebind only the Lite path, never the desktop one.
     internal static string Bind(string desktop, string home)
     {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         lock (Gate)
         {
             var source = Path.Combine(desktop, "auth.json");
             var target = Path.Combine(home, "auth.json");
             string state = Path.Combine(home, ".desktop-login-id");
-            if (Path.GetFullPath(source).Equals(Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase) ||
-                (File.GetAttributes(home) & FileAttributes.ReparsePoint) != 0)
+            // Check actual directories as CODEX_HOME may alias Lite through a junction.
+            if ((File.GetAttributes(home) & FileAttributes.ReparsePoint) != 0 ||
+                (Directory.Exists(desktop) && DirectoryId(desktop) == DirectoryId(home)))
                 throw new IOException("Lite 需要独立的会话目录。");
-            if (!File.Exists(source))
-                throw new IOException("未找到电脑上的 Codex 登录，请先登录 Codex 后再发送。");
             if (new FileInfo(source).LinkTarget is not null || new FileInfo(target).LinkTarget is not null ||
                 new FileInfo(state).LinkTarget is not null)
                 throw new IOException("登录文件路径包含重定向，请在电脑上检查 Lite 登录设置。");
-            string current = Identity(source);
-            string? linked = File.Exists(target) ? Identity(target) : null;
-            if (linked == current)
+
+            using var sync = new FileStream(state + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            string? current = File.Exists(source) ? Identity(source) : null;
+            string? existing = File.Exists(target) ? Identity(target) : null;
+            string? previous = null;
+            if (existing is not null)
             {
-                if (!File.Exists(state) || File.ReadAllText(state) != current) Remember(state, current);
-                return current;
+                // v1 stored only the NTFS ID, which can still identify a detached
+                // old link after desktop sign-in. v2 also detects in-place edits.
+                if (existing == current)
+                {
+                    File.Delete(target);
+                    existing = null;
+                }
+                else
+                {
+                    previous = Stamp(existing, ReadShared(target));
+                    var records = File.Exists(state) ? File.ReadAllLines(state) : [];
+                    if (!records.Contains(previous) && !records.Contains(existing))
+                        throw new IOException("Lite 有独立的登录记录。请先在电脑上保留这份记录，再启用共享登录。");
+                }
             }
-            if (linked is not null && (!File.Exists(state) || File.ReadAllText(state) != linked))
-                throw new IOException("Lite 有独立的登录记录。请先在电脑上保留这份记录，再启用共享登录。");
+            if (current is null)
+            {
+                if (existing is not null && Identity(target) == existing) File.Delete(target);
+                throw new IOException("未找到电脑上的 Codex 登录，请先登录 Codex 后再发送。");
+            }
+
+            byte[] snapshot = Snapshot(ReadShared(source));
+            if (Identity(source) != current) throw Changed();
+            if (existing is not null && previous == Stamp(existing, snapshot) && Identity(target) == existing)
+                return previous;
 
             string staged = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                if (!CreateHardLink(staged, source, IntPtr.Zero))
-                    throw new IOException("无法共享 Codex 登录，请检查两个数据目录位于同一 NTFS 卷且有读写权限。");
-                if (Identity(staged) != current || Identity(source) != current ||
-                    (linked is not null && Identity(target) != linked))
-                    throw new IOException("Codex 登录正在更新，请稍后再试。");
-                File.Move(staged, target, overwrite: linked is not null);
-                Remember(state, current);
-                return current;
+                var acl = new FileSecurity();
+                acl.SetAccessRuleProtection(true, false);
+                using var user = WindowsIdentity.GetCurrent();
+                acl.AddAccessRule(new FileSystemAccessRule(user.User!, FileSystemRights.FullControl, AccessControlType.Allow));
+                using (var output = new FileInfo(staged).Create(FileMode.CreateNew, FileSystemRights.FullControl,
+                    FileShare.None, 4096, FileOptions.None, acl))
+                    output.Write(snapshot);
+                string next = Stamp(Identity(staged), snapshot);
+                // Journal both versions so a crash on either side of the rename is recoverable.
+                Remember(state, previous is null ? next : previous + "\n" + next);
+                if (Identity(source) != current || (existing is not null &&
+                    (Identity(target) != existing || Stamp(existing, ReadShared(target)) != previous))) throw Changed();
+                try { File.Move(staged, target, overwrite: existing is not null); }
+                catch (UnauthorizedAccessException)
+                {
+                    throw new IOException("无法更新 Lite 登录文件，请检查文件占用和写入权限后重试。");
+                }
+                if (previous is not null) Remember(state, next);
+                return next;
             }
             finally { File.Delete(staged); }
         }
+    }
+
+    private static IOException Changed() => new("Codex 登录正在更新，请稍后再试。");
+
+    private static byte[] ReadShared(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (stream.Length > 1024 * 1024) throw new IOException("Codex 登录文件过大。");
+        byte[] data = new byte[stream.Length];
+        stream.ReadExactly(data);
+        return data;
+    }
+
+    private static string Stamp(string id, byte[] data) => id + ":" + Convert.ToHexString(SHA256.HashData(data));
+
+    // Transfer only the fields the CLI needs. A second refresh with the same
+    // single-use token could invalidate desktop login, even with separate files.
+    private static byte[] Snapshot(byte[] data)
+    {
+        try
+        {
+            if (JsonNode.Parse(data) is JsonObject auth)
+            {
+                if (auth["tokens"] is JsonObject tokens && tokens["id_token"] is JsonValue id &&
+                    id.TryGetValue<string>(out var idToken) && !string.IsNullOrWhiteSpace(idToken) &&
+                    tokens["access_token"] is JsonValue access &&
+                    access.TryGetValue<string>(out var value) && !string.IsNullOrWhiteSpace(value))
+                    return JsonSerializer.SerializeToUtf8Bytes(new
+                    {
+                        auth_mode = "chatgpt",
+                        tokens = new { id_token = idToken, access_token = value,
+                            refresh_token = "", account_id = tokens["account_id"] },
+                        last_refresh = auth["last_refresh"]
+                    });
+                if (auth["OPENAI_API_KEY"] is JsonValue key && key.TryGetValue<string>(out var apiKey) &&
+                    !string.IsNullOrWhiteSpace(apiKey))
+                    return JsonSerializer.SerializeToUtf8Bytes(new { auth_mode = "apikey", OPENAI_API_KEY = apiKey });
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException) { }
+        throw new IOException("无法读取桌面 Codex 登录，请确认桌面已登录并使用文件缓存。");
     }
 
     private static void Remember(string state, string id)
@@ -74,17 +158,30 @@ internal static class CodexLiteLogin
     [StructLayout(LayoutKind.Sequential)]
     private struct FileId { public ulong Volume; public Guid Id; }
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    private static extern bool CreateHardLink(string path, string existing, IntPtr security);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern SafeFileHandle CreateFile(string name, uint access, FileShare share, IntPtr security,
+        FileMode mode, uint flags, IntPtr template);
+
+    private static string DirectoryId(string directory)
+    {
+        using var handle = CreateFile(directory, 0, FileShare.ReadWrite | FileShare.Delete, IntPtr.Zero,
+            FileMode.Open, 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS */, IntPtr.Zero);
+        return Identity(handle);
+    }
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass, out FileId id, uint size);
 
-    private static string Identity(string path)
+    internal static string Identity(string path)
     {
         using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        if (!GetFileInformationByHandleEx(handle, 18 /* FileIdInfo */, out var id, (uint)Marshal.SizeOf<FileId>()))
-            throw new IOException("无法核对 Codex 登录文件，请检查所在磁盘是否支持 NTFS 硬链接。");
+        return Identity(handle);
+    }
+
+    private static string Identity(SafeFileHandle handle)
+    {
+        if (handle.IsInvalid || !GetFileInformationByHandleEx(handle, 18 /* FileIdInfo */, out var id, (uint)Marshal.SizeOf<FileId>()))
+            throw new IOException("无法核对 Codex 登录文件标识。");
         return $"{id.Volume:x16}-{id.Id:N}";
     }
 }

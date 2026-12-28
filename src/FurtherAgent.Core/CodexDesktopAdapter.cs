@@ -35,6 +35,8 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     public static CodexDesktopAdapter Lite(string directory)
     {
         Directory.CreateDirectory(directory);
+        // Migrate legacy links before the first phone connects.
+        CodexLiteLogin.Prepare(directory);
         return new CodexDesktopAdapter(directory, new CodexLiteCatalog(directory));
     }
     private CodexDesktopAdapter(string directory, CodexLiteCatalog catalog) : this(directory) => lite = catalog;
@@ -328,6 +330,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     }
     public async Task<AgentSettings> SettingsAsync(CancellationToken ct)
     {
+        await RefreshLiteLoginAsync(ct);
         if (live is { } liveSession) return await liveSession.SettingsAsync(ct);
         if (background is { } local) return await local.SettingsAsync(ct);
         JsonNode? value;
@@ -405,7 +408,8 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     {
         // An already-open CLI caches its account. Reopen the same idle thread
         // before submission, never interrupt an active turn or replay a request.
-        if (lite is null || sessionId is null || live?.ReadyForReset != true || CodexLiteLogin.Prepare(home) == loginId) return;
+        if (lite is null || sessionId is null || CodexLiteLogin.Prepare(home) == loginId) return;
+        if (live?.ReadyForReset != true) throw new IOException("桌面登录已更换，请等待当前任务结束后再试。");
         var resumed = await AttachAsync(sessionId, ct);
         Changed?.Invoke(resumed);
     }
