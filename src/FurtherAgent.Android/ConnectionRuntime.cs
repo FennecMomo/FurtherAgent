@@ -1,3 +1,4 @@
+using System.Text.Json;
 using FurtherAgent.Core;
 using FurtherAgent.Mobile;
 using ConnectionProfile = FurtherAgent.Mobile.ConnectionProfile;
@@ -20,21 +21,34 @@ internal static class ConnectionRuntime
         string id = DeviceConnectionPool<MobileSession>.Identity(profileServer, code);
         added.Completed += completion =>
         {
-            if (Connections.Entries.TryGetValue(id, out var current) && ReferenceEquals(current, added))
+            if (Connections.Entries.TryGetValue(id, out var current) && ReferenceEquals(current, added)
+                && added.Lite?.Contains(completion.SessionId) != false)
                 CompletionNotifications.Show(id, added.DeviceName, completion);
         };
         added.Failed += failure =>
         {
-            if (Connections.Entries.TryGetValue(id, out var current) && ReferenceEquals(current, added))
+            if (Connections.Entries.TryGetValue(id, out var current) && ReferenceEquals(current, added)
+                && added.Lite?.Contains(failure.SessionId) != false)
                 CompletionNotifications.ShowFailure(id, added.DeviceName, failure, SessionNotice.Failure(failure.Detail, added.Agent));
         };
         try
         {
             await added.ConnectAsync(RelayEndpoint.Address, code, profileServer);
-            if (App.Lite)
+            if (added.Lite is { } lite)
             {
-                string path = Preferences.Get("lite-workspace." + id, "");
-                await added.RestoreLiteWorkspaceAsync(path);
+                string key = "lite-workspaces." + id;
+                string legacy = "lite-workspace." + id;
+                LiteWorkspaceState? saved = null;
+                try { saved = JsonSerializer.Deserialize<LiteWorkspaceState>(Preferences.Get(key, "null")); }
+                catch (JsonException) { /* Fall back to the previous single workspace. */ }
+                await lite.RestoreAsync(saved, Preferences.Get(legacy, ""));
+                void Save(LiteWorkspaceState state)
+                {
+                    Preferences.Set(key, JsonSerializer.Serialize(state));
+                    Preferences.Remove(legacy);
+                }
+                lite.SelectionChanged += Save;
+                if (saved is null && lite.Items.Count > 0) Save(lite.State);
             }
         }
         catch { await added.DisposeAsync(); throw; }

@@ -7,10 +7,9 @@ using FurtherAgent.Core;
 // Isolated, explicit Android UI fixture. Never connects to a real Agent or uses user credentials.
 internal static class MobileUiFixture
 {
-    public static async Task RunAsync()
+    public static async Task RunAsync(bool lite = false, Action<bool, string>? check = null)
     {
         string root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../"));
-        string output = Path.Combine(root, "artifacts/android-validation"); Directory.CreateDirectory(output);
         var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start(); int port = ((IPEndPoint)listener.LocalEndpoint).Port; listener.Stop();
         var start = new ProcessStartInfo("dotnet") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
         start.ArgumentList.Add(Path.Combine(root, "src/FurtherAgent.Server/bin/Release/net10.0/FurtherAgent.Server.dll"));
@@ -24,11 +23,16 @@ internal static class MobileUiFixture
                 try { if ((await http.GetAsync($"http://127.0.0.1:{port}/health")).IsSuccessStatusCode) break; } catch when (i < 50) { }
                 await Task.Delay(100);
             }
-            Environment.SetEnvironmentVariable("FURTHERAGENT_FILES_ROOT", Path.Combine(output, "files"));
             using var registry = new RegistryClient($"http://127.0.0.1:{port}");
-            await using var host = new DeviceHost(registry, () => new UiAdapter()); await host.StartAsync("Android 隔离测试设备");
+            if (check is not null) { await LiteWorkspaceChecks.RunAsync(registry, port, check); return; }
+            string output = Path.Combine(root, lite ? "artifacts/lite-validation" : "artifacts/android-validation");
+            Directory.CreateDirectory(output);
+            Environment.SetEnvironmentVariable("FURTHERAGENT_FILES_ROOT", Path.Combine(output, "files"));
+            var workspaces = new LiteWorkspaceChecks.Catalog();
+            await using var host = new DeviceHost(registry, () => lite ? workspaces.NewAdapter() : new UiAdapter(), enableLan: !lite);
+            await host.StartAsync("Android 隔离测试设备");
             await File.WriteAllTextAsync(Path.Combine(output, "fixture.json"), Json.Node(new { port, code = host.Lease!.Code }).ToJsonString());
-            Console.WriteLine("ANDROID_UI_FIXTURE_READY (local details stored under artifacts/android-validation)");
+            Console.WriteLine($"ANDROID_UI_FIXTURE_READY (local details stored under {Path.GetRelativePath(root, output)})");
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(30));
             while (!File.Exists(Path.Combine(output, "stop"))) await Task.Delay(500, timeout.Token);
         }

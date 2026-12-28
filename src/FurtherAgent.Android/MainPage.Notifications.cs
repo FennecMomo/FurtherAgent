@@ -52,10 +52,11 @@ public sealed partial class MainPage
             ActivateConnection(pending.ConnectionId, target);
             await Navigation.PopToRootAsync(false);
             CloseDrawer();
+            CloseLiteMenu();
             await SelectAsync(pending.SessionId);
             CompletionNotifications.Clear(pending);
             nextCompletionAttempt = DateTime.MinValue;
-            if (pending.Failed && !closed && !suspended && session == target && target.View is { } view &&
+            if (pending.Failed && !closed && !suspended && deviceSession == target && session.View is { } view &&
                 view.Id == pending.SessionId && SessionNotice.IsFailure(view.Status) && SessionNotice.For(view, target.Agent) is { } notice)
                 await DisplayAlertAsync("执行异常", notice.Detail, "知道了");
         }

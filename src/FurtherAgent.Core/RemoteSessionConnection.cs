@@ -5,6 +5,7 @@ namespace FurtherAgent.Core;
 /// <summary>A session peer on a device's existing transport, with a legacy-host fallback.</summary>
 public sealed class RemoteSessionConnection(RemoteDevice owner, RegistryClient registry, string code) : IAsyncDisposable
 {
+    public const int MaxSharedChannels = SessionChannelMultiplexer.MaxChannels;
     private readonly CancellationTokenSource lifetime = new();
     private readonly SemaphoreSlim wake = new(0, 1);
     private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);

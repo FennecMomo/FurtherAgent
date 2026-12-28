@@ -218,7 +218,7 @@ internal static class SharedConnectionChecks
     }
 
     // Interrupt only fixture loopback sockets; leave the user's network configuration untouched.
-    private sealed class DisconnectGateway : IAsyncDisposable
+    internal sealed class DisconnectGateway : IAsyncDisposable
     {
         private readonly TcpListener listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource stop = new();

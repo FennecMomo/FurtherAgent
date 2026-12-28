@@ -200,7 +200,31 @@ addEventListener('scroll',updateJump,{passive:true});
 addEventListener('resize',updateJump);
 if(window.ResizeObserver)new ResizeObserver(updateJump).observe(document.getElementById('chat'));
 let armed=false,loading=false,touchY=null;
-const attachmentImages=new Map();
+let attachmentImages=new Map();
+// Lite keeps one WebView. Detach inactive trees so their links, images and
+// expanded details are preserved without participating in layout or queries.
+const workspaces=new Map();
+let workspaceKey='';
+function activateWorkspace(key,open){
+ const keep=new Set(open),chat=document.getElementById('chat');
+ for(const old of workspaces.keys())if(!keep.has(old))workspaces.delete(old);
+ if(workspaceKey===key)return true;
+ ++renderVersion;
+ if(workspaceKey&&keep.has(workspaceKey)){
+  const content=document.createDocumentFragment(),y=scrollY,bottom=innerHeight+y>=document.body.scrollHeight-100;
+  while(chat.firstChild)content.appendChild(chat.firstChild);
+  workspaces.set(workspaceKey,{content,y,bottom,images:attachmentImages});
+ }else chat.textContent='';
+ workspaceKey=key;
+ const saved=workspaces.get(key);
+ workspaces.delete(key);
+ attachmentImages=saved?.images||new Map();
+ armed=loading=false;touchY=null;
+ if(saved)chat.appendChild(saved.content);
+ scrollTo(0,saved?.bottom?document.body.scrollHeight:saved?.y||0);
+ updateJump();
+ return !!saved;
+}
 function setAttachmentImage(id,version,data){
  const key=id?JSON.stringify([id,version]):null, visible=key?null:new Set();
  for(const image of document.querySelectorAll('img[data-attachment]')){

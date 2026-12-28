@@ -75,6 +75,16 @@ internal static class CompletionNotifications
     public static void ShowFailure(string connectionId, string device, SessionFailure failure, SessionNotice notice) =>
         ShowResult(connectionId, failure.SessionId, "执行异常 · " + device, notice.Summary, notice.Detail);
 
+    private static string SessionTag(string connectionId, string sessionId) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(connectionId + "\n" + sessionId)));
+
+    internal static void DismissSession(string connectionId, string sessionId)
+    {
+        if (Pending is { } target && target.ConnectionId == connectionId && target.SessionId == sessionId) Pending = null;
+        try { Manager.Cancel(SessionTag(connectionId, sessionId), 4201); }
+        catch { /* Android notification availability must not block local removal. */ }
+    }
+
     private static void ShowResult(string connectionId, string sessionId, string title, string summary, string? failure)
     {
         if (Foreground && CurrentPage?.IsViewingCompletion(connectionId, sessionId) == true) return;
@@ -82,7 +92,7 @@ internal static class CompletionNotifications
         {
             EnsureChannel();
             if (!Manager.AreNotificationsEnabled()) return;
-            string tag = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(connectionId + "\n" + sessionId)));
+            string tag = SessionTag(connectionId, sessionId);
             var intent = new Intent(Context, typeof(MainActivity)).SetAction(OpenAction)
                 .SetData(global::Android.Net.Uri.Parse("furtheragent://completion/" + tag))
                 .SetFlags(ActivityFlags.ClearTop | ActivityFlags.SingleTop)

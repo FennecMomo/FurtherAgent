@@ -12,6 +12,7 @@ if (args is ["app-server", "--stdio", "-c", "thread_unload_delay_secs=0"] &&
 }
 using var testProfile = new TestProfile();
 if (args.Contains("--mobile-ui-fixture")) { await MobileUiFixture.RunAsync(); return; }
+if (args.Contains("--lite-ui-fixture")) { await MobileUiFixture.RunAsync(lite: true); return; }
 if (args.Contains("--speech-checks")) { await SpeechChecks.Run(); return; }
 
 int passed = 0;
@@ -22,6 +23,7 @@ void Check(bool condition, string name)
 }
 if (args.Contains("--codex-background-checks")) { await CodexBackgroundChecks.Run(testProfile.Path, Check); return; }
 if (args.Contains("--codex-lite-checks")) { await CodexLiteChecks.Run(Check); return; }
+if (args.Contains("--lite-workspace-checks")) { await MobileUiFixture.RunAsync(lite: true, Check); return; }
 if (args.Contains("--operation-history-checks")) { OperationHistoryChecks.Run(Check); return; }
 if (args.Contains("--mailbox-smoke")) { await MailboxChecks.Run(Check); return; }
 if (args.Contains("--slow-history-smoke")) { await SlowHistoryChecks.Run(Check); return; }

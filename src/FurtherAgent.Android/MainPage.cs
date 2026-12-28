@@ -12,7 +12,8 @@ public sealed partial class MainPage : ContentPage
     private DeviceConnectionPool<MobileSession> connections => ConnectionRuntime.Connections;
     private readonly Dictionary<string, string> connectionNames = [];
     private readonly Dictionary<string, string> legacyDraftScopes = [];
-    private MobileSession session = NewSession();
+    private MobileSession deviceSession = NewSession();
+    private MobileSession session => deviceSession.Lite?.Active ?? deviceSession;
     public MobileSession CurrentSession => session;
     private static MobileSession NewSession() => ConnectionRuntime.NewSession();
     private string? activeConnection;
@@ -90,16 +91,17 @@ public sealed partial class MainPage : ContentPage
         connectionState.MaximumWidthRequest = 86;
         var connection = new Grid { ColumnSpacing = 6, ColumnDefinitions = [new(GridLength.Star), new(GridLength.Auto)] };
         connection.Add(deviceButton); connection.Add(connectionState, 1);
-        var heading = new VerticalStackLayout { Spacing = 0, VerticalOptions = LayoutOptions.Center, Children = { title, connection } };
+        var heading = new VerticalStackLayout { Spacing = 0, VerticalOptions = LayoutOptions.Center,
+            Children = { App.Lite ? CreateLiteTitle() : title, connection } };
         var header = new Grid { Padding = new Thickness(8, 2, 8, 2), ColumnSpacing = 4,
             ColumnDefinitions = [new(GridLength.Auto), new(GridLength.Star), new(GridLength.Auto)] };
         conversations.BackgroundColor = Colors.Transparent;
         conversations.SetAppTheme(Button.ImageSourceProperty, ImageSource.FromFile("ic_menu.png"), ImageSource.FromFile("ic_menu_white.png"));
         if (App.Lite)
         {
-            title.Text = "FurtherAgent Lite";
+            deviceButton.MinimumHeightRequest = 32;
             conversations.SetAppTheme(Button.ImageSourceProperty, ImageSource.FromFile("ic_settings.png"), ImageSource.FromFile("ic_settings_white.png"));
-            header.Padding = new Thickness(16, 2, 8, 2);
+            header.Padding = new Thickness(12, 2, 8, 2);
             header.Add(conversations, 2);
         }
         else
@@ -112,7 +114,7 @@ public sealed partial class MainPage : ContentPage
         header.Add(heading, 1);
         AlignStart(deviceButton);
         transcript.SetAppThemeColor(BackgroundColorProperty, Colors.White, Color.FromArgb("#101C17"));
-        transcript.Navigated += (_, _) => { webTheme = null; webReady = true; lastHtml = lastSession = ""; QueueRender(); };
+        transcript.Navigated += (_, _) => { webTheme = null; webReady = true; lastHtml = lastSession = ""; liteWebKey = null; QueueRender(); };
         transcript.Source = new HtmlWebViewSource { Html = Transcript.Shell.Replace("<html lang=\"zh\">", $"<html lang=\"zh\" data-theme=\"{ChatTheme}\">") };
         transcript.Navigating += OnNavigating;
         send = Ui.Button("发送 ↑", SendAsync, true);
@@ -174,7 +176,7 @@ public sealed partial class MainPage : ContentPage
         status.PropertyChanged += (_, args) => { if (args.PropertyName == nameof(Label.Text)) UpdateStatusVisibility(); };
         var layout = new Grid { RowDefinitions = [new(GridLength.Auto), new(GridLength.Star), new(GridLength.Auto)] };
         layout.Add(header); layout.Add(transcriptHost, 0, 1); layout.Add(footer, 0, 2);
-        chatLayer = App.Lite ? layout : CreateDrawerHost(layout);
+        chatLayer = App.Lite ? CreateLiteMenuHost(layout) : CreateDrawerHost(layout);
         modelPanel.SetAppThemeColor(BackgroundColorProperty, Colors.White, Color.FromArgb("#101C17"));
         Content = new Grid { Children = { chatLayer, modelPanel } };
         composer.TextChanged += (_, change) =>
@@ -269,10 +271,12 @@ public sealed partial class MainPage : ContentPage
         connectionLabel.Text = session.Connected && session.View?.Prompts.Any(p => p.Kind is "item/tool/requestUserInput" or CodexQuestions.AsyncKind) == true ? "等待回答" : indicator.Label;
         connectionDot.Fill = new SolidColorBrush(Color.FromArgb(indicator.Color));
         if (session.Connected) preview = false;
-        string nextKey = session.View is { } view ? $"draft.{scope}.{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(view.Id)))}" : "";
+        string nextKey = session.View is { } view ? DraftKey(view.Id) : "";
         if (nextKey != draftKey)
         {
-            SaveDraft(); loadingDraft = true; draftKey = nextKey;
+            if (App.Lite) { StopImagePreviews(); CloseLiteMenu(); prependHistory = false; SaveComposerText(); }
+            else SaveDraft();
+            loadingDraft = true; draftKey = nextKey;
             if (nextKey.Length > 0 && !Preferences.ContainsKey(nextKey) && legacyDraftScopes.TryGetValue(scope, out var legacy))
             {
                 string oldKey = nextKey.Replace("draft." + scope + ".", "draft." + legacy + ".", StringComparison.Ordinal);
@@ -281,15 +285,17 @@ public sealed partial class MainPage : ContentPage
             }
             composer.Text = nextKey.Length > 0 ? Preferences.Get(nextKey, "") : ""; loadingDraft = false;
         }
-        title.Text = session.View?.Title ?? (preview ? "离线预览" : session.Connected ? "选择会话" : "FurtherAgent");
-        if (App.Lite) title.Text = session.View is { } current ? LiteTitle(current.Cwd) : "FurtherAgent Lite";
+        if (App.Lite) RefreshLiteTitle();
+        else title.Text = session.View?.Title ?? (preview ? "离线预览" : session.Connected ? "选择会话" : "FurtherAgent");
         if (!recognizingSpeech)
             status.Text = transferStatus ?? (CodexDirectInput.Unavailable(session.Agent, session.View)
                 ? CodexDirectInput.Required : session.Status + (backgroundServiceError is null ? "" : " · " + backgroundServiceError));
         deviceButton.Text = session.HasConnection ? $"{connectionNames.GetValueOrDefault(activeConnection ?? "", session.DeviceName)} ▾" : "连接设备 ▾";
         if (drawerLayer?.IsVisible == true) RenderDrawer();
         RefreshButtons(); UpdateEmptyChat(); QueueRender();
+        RenderLiteSelection();
     }
+    private string DraftKey(string id) => $"draft.{scope}.{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(id)))}";
     private List<RemoteFile> PendingFiles => uploads.GetValueOrDefault(draftKey) ?? [];
     private void RefreshButtons()
     {
@@ -300,7 +306,8 @@ public sealed partial class MainPage : ContentPage
         voice.IsEnabled = recognizingSpeech || composer.IsEnabled;
         Ui.SetAction(voice, recognizingSpeech ? (recordingSpeech ? "结束" : "取消") : "语音");
         SemanticProperties.SetDescription(voice, "按住说话，松手停止，文字保留，下拉放弃");
-        composer.Placeholder = session.View is not null && !preview ? "继续这个会话…" : "连接设备后，在这里发送消息…";
+        composer.Placeholder = session.View is not null && !preview ? "继续这个会话…"
+            : App.Lite && session.Connected ? "选择工作区后，在这里发送消息…" : "连接设备后，在这里发送消息…";
         send.IsEnabled = ready && (session.SendUncertain || view!.CanSend && hasDraft);
         Ui.SetAction(send, session.SendUncertain ? "核对" : session.Busy ? "等待…"
             : view is { CanSteer: true, Status: "active" or "running" } ? "追加指令" : "发送 ↑", true);
@@ -315,6 +322,7 @@ public sealed partial class MainPage : ContentPage
         bool hasQuestion = session.View?.Prompts.Any(p => p.Kind is "item/tool/requestUserInput" or CodexQuestions.AsyncKind) == true;
         Ui.SetAction(prompts, session.View?.Prompts.Count > 0 ? $"{(hasQuestion ? "回答问题" : "确认")} {session.View.Prompts.Count}" : "待确认", hasQuestion);
         conversations.IsEnabled = !session.Busy && !interactionBusy;
+        if (App.Lite) liteTitle.IsEnabled = CanSwitchLite;
         stop.IsVisible = session.View?.CanStop == true;
         send.IsVisible = session.SendUncertain || !stop.IsVisible || (hasDraft && session.View?.CanSend == true);
         prompts.IsVisible = session.View?.Prompts.Count > 0;
@@ -379,14 +387,32 @@ public sealed partial class MainPage : ContentPage
         rendering = true;
         try
         {
+            if (App.Lite && liteWebKey != draftKey)
+            {
+                string key = liteWebKey = draftKey;
+                string[] open = deviceSession.Lite?.Items.Select(item => DraftKey(item.View!.Id)).ToArray() ?? [];
+                foreach (string previous in liteFrames.Keys.Except(open).ToArray()) liteFrames.Remove(previous);
+                string restored = await transcript.EvaluateJavaScriptAsync(
+                    $"activateWorkspace({JsonSerializer.Serialize(key)},{JsonSerializer.Serialize(open)})");
+                if (key != draftKey) return;
+                lastHtml = "";
+                lastSession = restored == "true" ? session.View?.Id ?? "" : "";
+            }
             string theme = ChatTheme;
             if (webTheme != theme)
             {
                 await transcript.EvaluateJavaScriptAsync($"document.documentElement.dataset.theme='{theme}';");
                 webTheme = theme;
             }
+            if (App.Lite && liteWebKey != draftKey) return;
             var renderingSession = session; bool renderingPreview = preview;
             var view = preview ? Transcript.Preview : session.View ?? new SessionView("empty", "", "", "idle", null, [], []);
+            if (App.Lite && lastSession == view.Id && !prependHistory && liteFrames.TryGetValue(draftKey, out var frame)
+                && frame.View.TryGetTarget(out var shown) && ReferenceEquals(shown, view))
+            {
+                UpdateImagePreviews(renderingSession, view, frame.Images, false);
+                return;
+            }
             bool hasOlder = session.HasOlder, older = session.ReadingOlder;
             var inlineImages = new List<RemoteFile>();
             string html = await Task.Run(() => Transcript.Render(view, hasOlder, older, inlineImages: inlineImages));
@@ -397,12 +423,14 @@ public sealed partial class MainPage : ContentPage
             {
                 bool reset = lastSession != view.Id;
                 await transcript.EvaluateJavaScriptAsync($"renderTranscript({JsonSerializer.Serialize(html)}, {(reset ? "true" : "false")}, {(prepend ? "true" : "false")});");
+                if (App.Lite && liteWebKey != draftKey) return;
                 lastHtml = html; lastSession = view.Id;
             }
+            if (App.Lite && draftKey.Length > 0) liteFrames[draftKey] = (new(view), inlineImages);
             UpdateImagePreviews(renderingSession, view, inlineImages, changed);
         }
         catch (Exception ex) { status.Text = "记录显示失败，可重新选择会话：" + ex.Message; }
-        finally { rendering = false; }
+        finally { rendering = false; RenderLiteSelection(); }
     }
     private void SaveComposerText()
     {
@@ -413,10 +441,9 @@ public sealed partial class MainPage : ContentPage
     public void SaveDraft()
     {
         SaveComposerText();
-        if (activeConnection is { } id && session.HasConfirmedSelection && session.View is { } view)
+        if (!App.Lite && activeConnection is { } id && session.HasConfirmedSelection && session.View is { } view)
         {
             Preferences.Set("last-session." + id, view.Id);
-            if (App.Lite) Preferences.Set("lite-workspace." + id, view.Cwd);
         }
     }
     public void Detach()
@@ -464,13 +491,13 @@ public sealed partial class MainPage : ContentPage
     }
     private void ActivateConnection(string id, MobileSession target)
     {
-        if (activeConnection == id && ReferenceEquals(session, target))
+        if (activeConnection == id && ReferenceEquals(deviceSession, target))
         {
             OnChanged();
             return;
         }
         StopImagePreviews();
-        SaveDraft(); session = target; activeConnection = id; scope = id;
+        SaveDraft(); deviceSession = target; activeConnection = id; scope = id;
         preview = false; lastHtml = lastSession = ""; prependHistory = false; OnChanged();
     }
     public async Task DisconnectCurrentAsync()
@@ -484,18 +511,21 @@ public sealed partial class MainPage : ContentPage
         }
         var next = connections.Entries.LastOrDefault();
         if (next.Value is not null) ActivateConnection(next.Key, next.Value);
-        else { session = NewSession(); activeConnection = null; scope = ""; OnChanged(); }
+        else { deviceSession = NewSession(); activeConnection = null; scope = ""; OnChanged(); }
     }
     public async Task SelectAsync(string id)
     {
         if (!openingCompletion) CompletionNotifications.CancelPending();
         StopImagePreviews();
-        SaveDraft(); await session.SelectAsync(id); OnChanged();
+        SaveDraft();
+        if (deviceSession.Lite is { } lite) await lite.SelectByIdAsync(id);
+        else await session.SelectAsync(id);
+        OnChanged();
     }
     public Task PreviewAsync()
     {
         CompletionNotifications.CancelPending();
-        SaveDraft(); session = NewSession(); activeConnection = null; scope = "";
+        SaveDraft(); deviceSession = NewSession(); activeConnection = null; scope = "";
         preview = true; OnChanged();
         return Task.CompletedTask;
     }
@@ -588,6 +618,7 @@ public sealed partial class MainPage : ContentPage
     public void Suspend()
     {
         suspended = true;
+        CloseLiteMenu();
         StopImagePreviews();
         SaveDraft();
         // Do not keep recording after Home, screen lock, or switching applications.

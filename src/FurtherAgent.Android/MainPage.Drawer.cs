@@ -103,6 +103,7 @@ public sealed partial class MainPage
     protected override bool OnBackButtonPressed()
     {
         if (modelPanel.IsVisible) { CloseModelPanel(); return true; }
+        if (liteMenu?.IsVisible == true) { CloseLiteMenu(); return true; }
         if (drawerLayer?.IsVisible == true) { CloseDrawer(); return true; }
         return base.OnBackButtonPressed();
     }

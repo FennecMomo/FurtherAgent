@@ -4,7 +4,7 @@ using FurtherAgent.Core;
 namespace FurtherAgent.Mobile;
 
 // All UI changes are marshalled by the application. No Windows settings or credentials are read.
-public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache = null) : IAsyncDisposable
+public sealed partial class MobileSession(Action<Action> dispatch, HistoryCache? cache = null) : IAsyncDisposable
 {
     private string cacheScope = "";
     private bool paging, readingOlder;
@@ -95,7 +95,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
         if (completionOrder.Count > 512) seenCompletions.Remove(completionOrder.Dequeue());
         return true;
     }
-    private readonly HashSet<(string Scope, string Session)> uncertainSends = [];
+    private HashSet<(string Scope, string Session)> uncertainSends = [];
     public AgentSettings? Settings { get; private set; }
     public AgentInfo? Agent { get; private set; }
     public SessionView? View { get; private set; }
@@ -103,8 +103,8 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     public IReadOnlyList<WorkspaceInfo> Workspaces { get; private set; } = [];
     public string Status { get; private set; } = "尚未连接";
     public string DeviceName => remote?.Device?.Name ?? "远程设备";
-    public bool Connected => remote?.IsConnected == true;
-    public bool Connecting => remote?.IsReconnecting == true || Busy && remote is not null && !Connected;
+    public bool Connected => channel is null ? remote?.IsConnected == true : channel.IsConnected && boundPeer == channel.Peer;
+    public bool Connecting => remote?.IsReconnecting == true || (channel is not null || Busy) && remote is not null && !Connected;
     public bool HasConnection => remote is not null;
     public AgentIndicator Indicator => AgentIndicator.From(Connected, Connecting, View);
     public bool Busy { get; private set; }
@@ -118,9 +118,22 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
         if (View is { } view && uncertainSends.Remove((cacheScope, view.Id))) Notify();
     }
     private void Notify() => Changed?.Invoke();
-    private RpcPeer Peer => remote is { IsConnected: true } r ? r.Peer : throw new IOException("连接已断开，请等待恢复后再操作。");
+    private RpcPeer? Transport => channel is { } c ? (c.IsConnected ? c.Peer : null) : remote is { IsConnected: true } r ? r.Peer : null;
+    private RpcPeer Peer => Connected && Transport is { } peer ? peer : throw new IOException("连接已断开，请等待恢复后再操作。");
     public RpcPeer? ImagePeer(string sessionId) =>
-        selecting is null && selected == sessionId && remote is { IsConnected: true } owner ? owner.Peer : null;
+        selecting is null && selected == sessionId && Connected ? Transport : null;
+
+    private void HandleSnapshot(RpcPeer source, JsonNode node)
+    {
+        var incoming = Json.Read<SessionView>(node);
+        dispatch(() =>
+        {
+            if (Transport != source) return;
+            if (incoming.Id == selecting) selectingUpdate = incoming;
+            else if (selecting is not null && incoming.Id == selected) previousUpdate = incoming;
+            else if (selecting is null && incoming.Id == selected) { Accept(incoming); Notify(); }
+        });
+    }
 
     private async Task Run(Func<Task> action, CancellationToken? waitForSlot = null)
     {
@@ -169,16 +182,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
                 });
                 return;
             }
-            if (method != "session" || node is null) return;
-            var source = owner.Peer;
-            var incoming = Json.Read<SessionView>(node);
-            dispatch(() =>
-            {
-                if (remote != owner || owner.Peer != source) return;
-                if (incoming.Id == selecting) selectingUpdate = incoming;
-                else if (selecting is not null && incoming.Id == selected) previousUpdate = incoming;
-                else if (selecting is null && incoming.Id == selected) { Accept(incoming); Notify(); }
-            });
+            if (method == "session" && node is not null) HandleSnapshot(owner.Peer, node);
         };
         owner.ConnectionChanged += (_, message) => dispatch(() =>
         {
@@ -200,6 +204,8 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
             Sessions = Sorted(await Peer.CallAsync("sessions", null));
             await RefreshWorkspaceListAsync();
             heartbeat = new(client, owner); heartbeat.Start();
+            if (RequireDedicatedChat)
+                Lite = new LiteWorkspaces(this, () => OpenChannelAsync(owner, client, code.Trim()), Notify);
             Status = "已连接 · " + owner.ConnectionKind + " · " + Agent.Name;
         }
         catch { await CloseConnectionAsync(); Status = "连接失败，请检查地址与授权码"; throw; }
@@ -268,7 +274,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     private async Task AttachCoreAsync(string id, bool reset = true, bool previewCache = false)
     {
         long revision = ++generation;
-        var source = Peer;
+        var source = Transport ?? throw new IOException("连接已断开，请等待恢复后再操作。");
         var oldView = View;
         string oldStatus = Status;
         selecting = id;
@@ -278,10 +284,11 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
             if (saved is not null && saved.Id == id)
             { View = saved; Status = "显示本地缓存 · 正在同步最新状态…"; Notify(); }
             var view = Json.Read<SessionView>(await SessionHistory.ReadAsync(source, "attach", new { id }));
-            if (revision != generation || source != remote?.Peer) throw new IOException("连接已变更，请重新选择会话。");
+            if (revision != generation || source != Transport) throw new IOException("连接已变更，请重新选择会话。");
             if (view.Id != id) throw new IOException("收到的会话与所选会话不符，请重新连接。");
             if (selected != id) Settings = null;
             selected = id;
+            if (channel is not null) boundPeer = source;
             Accept(selectingUpdate ?? view, reset);
             if (pendingCreate?.Created?.Id == id) pendingCreate = null;
             if (reset) Status = "已同步最新记录";
@@ -308,24 +315,7 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
         catch (Exception ex) when (!required && ex is IOException or TimeoutException) { /* Workspace lookup is optional. */ }
     }
 
-    public async Task RestoreLiteWorkspaceAsync(string path)
-    {
-        if (Agent?.DedicatedChat != true) return;
-        var last = path.Length == 0 ? Sessions.FirstOrDefault() : Sessions.FirstOrDefault(s => s.Cwd == path);
-        if (last is null)
-        {
-            if (path.Length > 0) Status = "上次的工作区无法恢复，请重新选择。";
-            return;
-        }
-        try { await SelectAsync(last.Id); }
-        catch (Exception ex) when (Connected && ex is IOException or TimeoutException)
-        {
-            // A stale workspace must not prevent pairing or choosing another one.
-            Status = "上次的对话无法打开，请重新选择工作区。";
-        }
-    }
-
-    public Task OpenLiteAsync(string cwd, bool reset = false) => Run(async () =>
+    internal Task OpenLiteAsync(string cwd, bool reset = false) => Run(async () =>
     {
         if (Agent?.DedicatedChat != true) throw new IOException("未连接 Lite 接入端。");
         if (string.IsNullOrWhiteSpace(cwd)) throw new ArgumentException("请选择工作区。");
@@ -340,15 +330,20 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
         {
             // A successful reset retires this view even if opening the replacement
             // fails. Keep its draft visible and allow reopening the workspace.
-            View = latest = previous with { Status = "readOnly", StatusDetail = "对话已更新，请重新选择工作区。", CanSend = false,
-                CanConfigure = false, CanStop = false, Prompts = [] };
-            Settings = null;
+            MarkLiteChatReplaced(previous);
         }
         await AttachCoreAsync(created.Id);
         pendingLite = null;
         Sessions = Sessions.Where(s => s.Cwd != created.Cwd && s.Id != created.Id).Prepend(created).ToArray();
         await RefreshFilesCoreAsync();
     });
+
+    private void MarkLiteChatReplaced(SessionView previous)
+    {
+        View = latest = previous with { Status = "readOnly", StatusDetail = "对话已更新，请重新选择工作区。", CanSend = false,
+            CanConfigure = false, CanStop = false, Prompts = [] };
+        Settings = null;
+    }
 
     public Task CreateAsync(string cwd = "") => Run(async () =>
     {
@@ -526,6 +521,13 @@ public sealed class MobileSession(Action<Action> dispatch, HistoryCache? cache =
     {
         ++generation;
         var old = remote; remote = null;
+        if (channel is { } child)
+        {
+            channel = null; boundPeer = null; heartbeat = null;
+            await child.DisposeAsync();
+            return;
+        }
+        if (Lite is { } tabs) { Lite = null; await tabs.DisposeAsync(); }
         if (heartbeat is not null) { await heartbeat.DisposeAsync(); heartbeat = null; }
         if (old is not null) await old.DisposeAsync();
         registry?.Dispose(); registry = null;
