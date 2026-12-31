@@ -30,7 +30,8 @@ internal static class CodexLiteChecks
                 check(adapter.Info.DedicatedChat && (await adapter.ListAsync(ct)).Count == 0, "Lite starts empty");
                 one = await adapter.CreateAsync(Request(), "lite:open", first, ct);
                 var view = await adapter.AttachAsync(one.Id, ct);
-                check(view.Id == one.Id && view.CanSend && CodexWorkspaces.SamePath(view.Cwd, first), "CLI stdio live attach");
+                check(view.Id == one.Id && view.CanSend && CodexWorkspaces.SamePath(view.Cwd, first) &&
+                    !CodexBackgroundSession.HasWriter(home, one.Id), "Lite browses the real CLI without taking a writer");
             }
             await using var restarted = CodexDesktopAdapter.Lite(home);
             check((await restarted.CreateAsync(Request(), "lite:open", first, ct)).Id == one.Id &&

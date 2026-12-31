@@ -50,7 +50,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     internal bool ReportsCompletion => live is not null || background is not null;
     internal bool HasSharedSubscription => lite is null && live is not null;
     internal CodexLiteCatalog? LiteCatalog => lite;
-    internal bool ReadyForLiteReset => lite is not null && live?.ReadyForReset == true;
+    internal bool ReadyForLiteReset => lite is not null && background?.ReadyForReset == true;
     public void SetObserved(bool value)
     {
         observed = value;
@@ -148,16 +148,19 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         if (!Guid.TryParse(id, out _)) throw new ArgumentException("会话 ID 无效。");
         if (lite is not null && !lite.Sessions().Any(s => s.Id == id))
             throw new IOException("此对话已重置，请重新选择工作区。");
-        var endpoint = lite is null ? CodexSharedDesktop.Endpoint(home) : "stdio";
+        var endpoint = lite is null ? CodexSharedDesktop.Endpoint(home) : null;
+        string? currentLogin = lite is null ? null : CodexLiteLogin.Prepare(home);
         if (background is { } existing)
         {
-            if (existing.View.Id == id && (existing.Writing || string.IsNullOrWhiteSpace(endpoint) && IsDesktopPipeMissing()))
+            if (existing.View.Id == id && (existing.Writing || (lite is not null
+                ? loginId == currentLogin : string.IsNullOrWhiteSpace(endpoint) && IsDesktopPipeMissing())))
                 return existing.AttachCached(ct);
             if (existing.Writing) throw new IOException("当前会话仍在运行，请等待任务结束。");
             background = null;
             await existing.DisposeAsync();
         }
-        if (live is not null && lite is null && sessionId == id)
+        if (lite is not null) return await OpenBackgroundAsync(id, currentLogin, ct);
+        if (live is not null && sessionId == id)
         {
             if (endpoint == sharedEndpoint || !live.ReadyForRelease)
                 return await live.AttachAsync(sharedEndpoint!, ct);
@@ -165,26 +168,23 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         }
         if (!string.IsNullOrWhiteSpace(endpoint))
         {
-            string? currentLogin = lite is null ? null : CodexLiteLogin.Prepare(home);
-            if (live is not null && (sessionId != id || (loginId != currentLogin && live.ReadyForReset)))
+            if (live is not null && sessionId != id)
             {
                 await live.DisposeAsync();
                 live = null;
             }
             if (live is not null) return await live.AttachAsync(endpoint, ct);
-            var connected = new CodexLiveSession(id, lite is null ? null : home);
+            var connected = new CodexLiveSession(id);
             connected.Changed += view => { if (ReferenceEquals(live, connected)) Changed?.Invoke(view); };
             connected.Faulted += error => { if (ReferenceEquals(live, connected)) Faulted?.Invoke(error); };
             connected.Completed += completion => Completed?.Invoke(completion);
-            if (lite is not null) connected.Failed += failure => Failed?.Invoke(failure);
             live = connected;
             connected.SetObserved(observed);
             try
             {
                 var view = await connected.AttachAsync(endpoint, ct);
                 sessionId = id;
-                loginId = currentLogin;
-                if (lite is null) sharedEndpoint = endpoint;
+                sharedEndpoint = endpoint;
                 return view;
             }
             catch { live = null; await connected.DisposeAsync(); throw; }
@@ -192,14 +192,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         try { await ConnectAsync(ct); }
         catch (DesktopPipeUnavailable) when (OperatingSystem.IsWindows())
         {
-            var session = await CodexBackgroundSession.OpenAsync(home, id, ct);
-            session.Changed += view => { if (ReferenceEquals(background, session)) Changed?.Invoke(view); };
-            session.Completed += completion => Completed?.Invoke(completion);
-            session.Faulted += error => { if (ReferenceEquals(background, session)) Faulted?.Invoke(error); };
-            background = session;
-            sessionId = id;
-            session.SetObserved(observed);
-            return session.View;
+            return await OpenBackgroundAsync(id, null, ct);
         }
         string discoveredOwner = await CodexThreadActivation.ActivateAsync(id, CodexThreadActivation.Open, async token =>
         {
@@ -222,6 +215,20 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         await FollowAsync(true, ct);
         try { return await snapshot.Task.WaitAsync(TimeSpan.FromSeconds(15), ct); }
         catch (TimeoutException) { throw new IOException("桌面会话已打开，但未及时收到快照，请稍后重新选择该会话。"); }
+    }
+
+    private async Task<SessionView> OpenBackgroundAsync(string id, string? currentLogin, CancellationToken ct)
+    {
+        var session = await CodexBackgroundSession.OpenAsync(home, id, ct, lite: lite is not null);
+        session.Changed += view => { if (ReferenceEquals(background, session)) Changed?.Invoke(view); };
+        session.Completed += completion => Completed?.Invoke(completion);
+        session.Failed += failure => Failed?.Invoke(failure);
+        session.Faulted += error => { if (ReferenceEquals(background, session)) Faulted?.Invoke(error); };
+        background = session;
+        sessionId = id;
+        loginId = currentLogin;
+        session.SetObserved(observed);
+        return session.View;
     }
 
     private async Task ReleaseSharedAsync()
@@ -409,7 +416,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         // An already-open CLI caches its account. Reopen the same idle thread
         // before submission, never interrupt an active turn or replay a request.
         if (lite is null || sessionId is null || CodexLiteLogin.Prepare(home) == loginId) return;
-        if (live?.ReadyForReset != true) throw new IOException("桌面登录已更换，请等待当前任务结束后再试。");
+        if (background?.Writing == true) throw new IOException("桌面登录已更换，请等待当前任务结束后再试。");
         var resumed = await AttachAsync(sessionId, ct);
         Changed?.Invoke(resumed);
     }

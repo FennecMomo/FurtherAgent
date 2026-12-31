@@ -69,6 +69,30 @@ internal static class CodexBackgroundChecks
             await session.MutateAsync(s => s.InterruptAsync(ct), ct, requireLive: true);
             await Wait(() => Saw("released") && !session.Writing);
             check(Saw("stop") && !Saw("queued"), "an interrupted turn relinquishes its writer while the controller stays attached");
+
+            home = Directory.CreateDirectory(Path.Combine(root, "lite-stdio")).FullName;
+            Environment.SetEnvironmentVariable("FURTHERAGENT_TEST_CODEX_HOME", home);
+            File.WriteAllText(Path.Combine(home, "lite-sessions.json"), Json.Node(new[]
+            {
+                new { request = "fixture", session = new SessionInfo(ThreadId, "fixture", "", home) }
+            }).ToJsonString());
+            await using var lite = CodexDesktopAdapter.Lite(home);
+            var initial = await lite.AttachAsync(ThreadId, ct);
+            var latest = HistoryPaging.Latest(initial);
+            var window = latest.History!;
+            var prior = HistoryPaging.Page(initial, window.Start, window.Revision);
+            check(latest.Messages.Count == 8 && prior.Messages.Count == 8 && prior.End == window.Start &&
+                latest.Messages.Last().Text == "16" && prior.Messages.First().Text == "1" &&
+                !Saw("resume") && lite.ReadyForLiteReset, "Lite pages backwards from the newest 16 summaries without resume");
+            await lite.SendAsync("isolated", ct);
+            var active = await lite.AttachAsync(ThreadId, ct);
+            check(Saw("lean") && Saw("tail") && Saw("start") && active.TurnId == TurnId && !lite.ReadyForLiteReset,
+                "Lite resumes without inline history, reads a deferred tail and sends once");
+            await lite.SendAsync("steer", ct);
+            await lite.InterruptAsync(ct);
+            await Wait(() => Saw("released"));
+            check(Saw("steer") && Saw("stop") && !Saw("duplicate") && !Saw("queued"),
+                "Lite reconnects to the same turn, steers and releases without replay");
         }
         finally
         {
@@ -85,6 +109,7 @@ internal static class CodexBackgroundChecks
         Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
         var thread = new { id = ThreadId, status = new { type = "idle" }, name = "fixture", model = "test", modelProvider = "test" };
         var page = new { data = Array.Empty<object>() };
+        bool lite = File.Exists(Path.Combine(home, "lite-sessions.json")), resumed = false;
         void Signal(string name) => File.WriteAllText(Path.Combine(home, name), "");
         void Write(object message) => Console.WriteLine(Json.Node(message).ToJsonString());
         while (await Console.In.ReadLineAsync() is { } line)
@@ -98,11 +123,28 @@ internal static class CodexBackgroundChecks
             {
                 case "initialize": break;
                 case "thread/read": result = new { thread }; break;
+                case "thread/turns/list" when lite:
+                    if (input["limit"]?.GetValue<int>() != 16 || input["sortDirection"]?.ToString() != "desc" ||
+                        input["deferImages"]?.GetValue<bool>() != true) throw new InvalidOperationException();
+                    if (resumed) Signal("tail");
+                    result = new { data = Enumerable.Range(1, 16).Reverse().Select(n => new
+                    {
+                        id = $"turn-{n}", status = "completed",
+                        items = new[] { new { type = "agentMessage", text = n.ToString() } }
+                    }) };
+                    break;
                 case "thread/turns/list" or "thread/queue/list": result = page; break;
                 case "model/list": result = new { data = new[] { new { id = "test" } } }; break;
                 case "account/rateLimits/read": break;
                 case "thread/resume":
                     Signal("resume");
+                    if (lite)
+                    {
+                        resumed = true;
+                        if (input["excludeTurns"]?.GetValue<bool>() == true && input["initialTurnsPage"] is null) Signal("lean");
+                        result = new { thread };
+                        break;
+                    }
                     if (File.Exists(Path.Combine(home, "conflict")))
                     {
                         Write(new { id, error = new { code = -32600, message = "Thread already has an active writer" } });

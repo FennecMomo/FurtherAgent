@@ -9,6 +9,7 @@ internal sealed class CodexBackgroundSession : IAsyncDisposable
     internal const string Busy = "桌面或其他 Codex 正在使用此会话。可继续查看，释放后自动恢复操作。";
     private readonly string home;
     private readonly string id;
+    private readonly bool lite;
     private readonly CodexQueuedSession monitor;
     private readonly SemaphoreSlim operations = new(1, 1);
     private readonly CancellationTokenSource lifetime = new();
@@ -25,14 +26,18 @@ internal sealed class CodexBackgroundSession : IAsyncDisposable
 
     public SessionView View => view;
     internal bool Writing => writer is not null || acquiring;
+    internal bool ReadyForReset => !acquiring && (writer?.ReadyForReset ??
+        (view.CanSend && !HasWriter(home, id) && CodexRecovery.CanReplaceLiteChat(view)));
     public event Action<SessionView>? Changed;
     public event Action<SessionCompletion>? Completed;
+    public event Action<SessionFailure>? Failed;
     public event Action<string>? Faulted;
 
-    private CodexBackgroundSession(string home, string id, CodexQueuedSession.Initial seed)
+    private CodexBackgroundSession(string home, string id, CodexQueuedSession.Initial seed, bool lite)
     {
         this.home = home;
         this.id = id;
+        this.lite = lite;
         monitor = new CodexQueuedSession(seed, ct => OpenReaderAsync(home, ct), Stored, Notify, Present);
         view = monitor.View;
     }
@@ -44,12 +49,12 @@ internal sealed class CodexBackgroundSession : IAsyncDisposable
         catch { await reader.DisposeAsync(); throw; }
     }
 
-    internal static async Task<CodexBackgroundSession> OpenAsync(string home, string id, CancellationToken ct)
+    internal static async Task<CodexBackgroundSession> OpenAsync(string home, string id, CancellationToken ct, bool lite = false)
     {
         await using var reader = await OpenReaderAsync(home, ct);
         var seed = await CodexQueuedSession.ReadInitialAsync(reader, id, ct);
         ct.ThrowIfCancellationRequested();
-        return new(home, id, seed);
+        return new(home, id, seed, lite);
     }
 
     // Codex uses a byte-range lock on Windows. Probe with a shared read only:
@@ -161,10 +166,11 @@ internal sealed class CodexBackgroundSession : IAsyncDisposable
 
         acquiring = true;
         monitor.Pause(true);
-        var candidate = new CodexLiveSession(id, backgroundHome: home);
+        var candidate = new CodexLiveSession(id, backgroundHome: home, lite: lite);
         candidate.SetObserved(observed);
         candidate.Changed += next => LiveChanged(candidate, next);
         candidate.Completed += Notify;
+        if (lite) candidate.Failed += failure => Failed?.Invoke(failure);
         candidate.Faulted += error => { if (ReferenceEquals(candidate, writer)) Faulted?.Invoke(error); };
         try
         {
@@ -177,6 +183,10 @@ internal sealed class CodexBackgroundSession : IAsyncDisposable
         {
             ConnectionDiagnostics.Record("codex", "writer-busy", candidate.TraceId);
             throw new IOException(Busy, ex);
+        }
+        catch (TimeoutException ex) when (lite)
+        {
+            throw new IOException("恢复 Codex 会话超时，本次操作尚未提交，仍可查看历史。请稍后重试。", ex);
         }
         finally
         {

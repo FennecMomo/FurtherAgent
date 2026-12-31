@@ -50,11 +50,11 @@ internal sealed class CodexLiveSession : IAsyncDisposable
     public event Action<SessionCompletion>? Completed;
     public event Action<SessionFailure>? Failed;
 
-    public CodexLiveSession(string id, string? liteHome = null, string? backgroundHome = null)
+    public CodexLiveSession(string id, string? backgroundHome = null, bool lite = false)
     {
-        lite = liteHome is not null;
+        this.lite = lite;
         background = backgroundHome is not null;
-        connection = new(backgroundHome ?? liteHome, background);
+        connection = new(backgroundHome, background, liteWriter: lite);
         this.id = id;
         threadId = Guid.Parse(id).ToString("D");
         connection.Received += Receive;
@@ -68,7 +68,11 @@ internal sealed class CodexLiveSession : IAsyncDisposable
             if (thread is not null) return View();
         }
         await connection.OpenAsync(endpoint, ct);
-        var reply = await CodexLiveHistory.ResumeAsync(connection, threadId, ct);
+        // The Lite reader already owns history. Resume without inline images,
+        // then read a fresh, deferred tail to pick up intervening turns.
+        var reply = lite
+            ? await connection.CallAsync("thread/resume", new { threadId, excludeTurns = true }, ct)
+            : await CodexLiveHistory.ResumeAsync(connection, threadId, ct);
         if (reply["thread"] is not JsonObject snapshot || Text(snapshot["id"]) != threadId)
             throw new IOException("共享 Codex App Server 返回了不同的会话。");
         var page = reply["initialTurnsPage"];
@@ -91,7 +95,8 @@ internal sealed class CodexLiveSession : IAsyncDisposable
             foreach (var update in early) Apply(update.Method, update.Args, update.Request, bootstrap: true);
             early.Clear();
             string cursor = Text(page?["nextCursor"]);
-            if ((!background || stored?.HasOlder == true || stored?.MoreDetails == true) && (cursor.Length > 0 || Turns.Any(NeedsItems)))
+            bool readOlder = !background || (!lite && (stored?.HasOlder == true || stored?.MoreDetails == true));
+            if (readOlder && (cursor.Length > 0 || Turns.Any(NeedsItems)))
                 earlierHistory = ReadEarlierAsync(cursor, lifetime.Token);
             return View();
         }

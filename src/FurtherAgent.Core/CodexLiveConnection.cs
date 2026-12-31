@@ -9,7 +9,7 @@ namespace FurtherAgent.Core;
 internal sealed class CodexHistoryPageTooLargeException() : IOException("Codex 历史页超过本机读取上限。");
 
 // A shared desktop socket, or an isolated stdio process in the requested profile.
-internal sealed class CodexLiveConnection(string? home = null, bool background = false) : ICodexMetadata
+internal sealed class CodexLiveConnection(string? home = null, bool background = false, bool liteWriter = false) : ICodexMetadata
 {
     private System.Diagnostics.Process? child;
     private Task stderr = Task.CompletedTask;
@@ -62,7 +62,9 @@ internal sealed class CodexLiveConnection(string? home = null, bool background =
     public async Task<JsonNode> CallAsync(string method, object args, CancellationToken ct)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.Token);
-        deadline.CancelAfter(TimeSpan.FromSeconds(25));
+        // Leave room inside the mobile send deadline (180s) for the first
+        // deferred page and turn/start. Never extend or replay a submitted turn.
+        deadline.CancelAfter(TimeSpan.FromSeconds(liteWriter && method == "thread/resume" ? 110 : 25));
         long id = Interlocked.Increment(ref sequence);
         var reply = new TaskCompletionSource<JsonNode>(TaskCreationOptions.RunContinuationsAsynchronously);
         pending[id] = reply;
