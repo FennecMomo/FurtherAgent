@@ -98,12 +98,12 @@ internal sealed class CodexAppServer : ICodexMetadata
     }
     internal static async Task<CodexAppServer> OpenAsync(string home, CancellationToken ct)
     {
-        var client = new CodexAppServer(StartProcess(home));
+        var client = new CodexAppServer(StartProcess(home, out _));
         return await InitializeAsync(client, ct);
     }
-    internal static Process StartProcess(string home, bool background = false)
+    internal static Process StartProcess(string home, out CodexLiteLogin.Login? login, bool background = false)
     {
-        CodexLiteLogin.Prepare(home);
+        login = CodexLiteLogin.Prepare(home);
         var start = new ProcessStartInfo(FindExecutable())
         {
             UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,

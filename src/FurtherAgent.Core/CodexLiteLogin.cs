@@ -16,7 +16,15 @@ internal static class CodexLiteLogin
     private static readonly string LiteRoot = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FurtherAgent", "Lite");
 
-    internal static string? Prepare(string home)
+    // Stamp protects the managed file. Account is only for deciding whether
+    // an already running CLI may continue, never for authenticating a token.
+    internal sealed record Login(string Stamp, string? Account)
+    {
+        internal bool SameAccount(Login? next) =>
+            this == next || (Account is not null && Account == next?.Account);
+    }
+
+    internal static Login? Prepare(string home)
     {
         if (!OperatingSystem.IsWindows() ||
             !string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(home)), Path.Combine(LiteRoot, "codex"),
@@ -32,7 +40,7 @@ internal static class CodexLiteLogin
         return Bind(desktop, home);
     }
 
-    internal static string Bind(string desktop, string home)
+    internal static Login Bind(string desktop, string home)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         lock (Gate)
@@ -75,10 +83,10 @@ internal static class CodexLiteLogin
                 throw new IOException("未找到电脑上的 Codex 登录，请先登录 Codex 后再发送。");
             }
 
-            byte[] snapshot = Snapshot(ReadShared(source));
+            byte[] snapshot = Snapshot(ReadShared(source), out var account);
             if (Identity(source) != current) throw Changed();
             if (existing is not null && previous == Stamp(existing, snapshot) && Identity(target) == existing)
-                return previous;
+                return new(previous, account);
 
             string staged = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
@@ -101,7 +109,7 @@ internal static class CodexLiteLogin
                     throw new IOException("无法更新 Lite 登录文件，请检查文件占用和写入权限后重试。");
                 }
                 if (previous is not null) Remember(state, next);
-                return next;
+                return new(next, account);
             }
             finally { File.Delete(staged); }
         }
@@ -122,8 +130,9 @@ internal static class CodexLiteLogin
 
     // Transfer only the fields the CLI needs. A second refresh with the same
     // single-use token could invalidate desktop login, even with separate files.
-    private static byte[] Snapshot(byte[] data)
+    private static byte[] Snapshot(byte[] data, out string? account)
     {
+        account = null;
         try
         {
             if (JsonNode.Parse(data) is JsonObject auth)
@@ -132,6 +141,8 @@ internal static class CodexLiteLogin
                     id.TryGetValue<string>(out var idToken) && !string.IsNullOrWhiteSpace(idToken) &&
                     tokens["access_token"] is JsonValue access &&
                     access.TryGetValue<string>(out var value) && !string.IsNullOrWhiteSpace(value))
+                {
+                    account = AccountKey(idToken, tokens["account_id"]);
                     return JsonSerializer.SerializeToUtf8Bytes(new
                     {
                         auth_mode = "chatgpt",
@@ -139,6 +150,7 @@ internal static class CodexLiteLogin
                             refresh_token = "", account_id = tokens["account_id"] },
                         last_refresh = auth["last_refresh"]
                     });
+                }
                 if (auth["OPENAI_API_KEY"] is JsonValue key && key.TryGetValue<string>(out var apiKey) &&
                     !string.IsNullOrWhiteSpace(apiKey))
                     return JsonSerializer.SerializeToUtf8Bytes(new { auth_mode = "apikey", OPENAI_API_KEY = apiKey });
@@ -146,6 +158,26 @@ internal static class CodexLiteLogin
         }
         catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException) { }
         throw new IOException("无法读取桌面 Codex 登录，请确认桌面已登录并使用文件缓存。");
+    }
+
+    // A workspace can be shared by multiple users. Require both identities.
+    // Unknown formats and API keys retain the conservative exact-stamp check.
+    private static string? AccountKey(string idToken, JsonNode? accountId)
+    {
+        try
+        {
+            var parts = idToken.Split('.');
+            if (parts.Length != 3) return null;
+            var claims = JsonNode.Parse(System.Buffers.Text.Base64Url.DecodeFromChars(parts[1]));
+            var auth = claims?["https://api.openai.com/auth"];
+            string? user = claims?["sub"]?.GetValue<string>() ?? auth?["chatgpt_user_id"]?.GetValue<string>();
+            string? workspace = accountId?.GetValue<string>() ?? auth?["chatgpt_account_id"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(user) || string.IsNullOrWhiteSpace(workspace)) return null;
+            var key = JsonSerializer.SerializeToUtf8Bytes(new[] { claims?["iss"]?.GetValue<string>(), user, workspace });
+            return Convert.ToHexString(SHA256.HashData(key));
+        }
+        catch (Exception ex) when (ex is FormatException or JsonException or InvalidOperationException or ArgumentException)
+        { return null; }
     }
 
     private static void Remember(string state, string id)

@@ -18,6 +18,7 @@ internal sealed class CodexLiveConnection(string? home = null, bool background =
     private readonly CancellationTokenSource lifetime = new();
     private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonNode>> pending = new();
     internal int TraceId { get; } = ConnectionDiagnostics.NewId();
+    internal CodexLiteLogin.Login? Login { get; private set; }
     private Task? reader;
     private long sequence;
 
@@ -28,7 +29,8 @@ internal sealed class CodexLiveConnection(string? home = null, bool background =
     {
         if (endpoint == "stdio")
         {
-            child = CodexAppServer.StartProcess(home ?? throw new IOException("缺少 Codex 数据目录。"), background);
+            child = CodexAppServer.StartProcess(home ?? throw new IOException("缺少 Codex 数据目录。"), out var login, background);
+            Login = login;
             stderr = CodexAppServer.DrainAsync(child.StandardError);
             reader = ReadLinesAsync(child.StandardOutput.BaseStream, lifetime.Token);
         }

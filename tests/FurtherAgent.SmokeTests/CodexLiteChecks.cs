@@ -98,10 +98,10 @@ internal static class CodexLiteChecks
             try { action(); return false; }
             catch (IOException) { return true; }
         }
-        static string Login(string name)
+        static string Login(string name, string user = "test-user")
         {
             string claims = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(
-                $$$"""{"email":"{{{name}}}@example.invalid","https://api.openai.com/auth":{"chatgpt_account_id":"{{{name}}}","chatgpt_plan_type":"plus"}}"""))
+                $$$"""{"sub":"{{{user}}}","email":"{{{name}}}@example.invalid","https://api.openai.com/auth":{"chatgpt_account_id":"{{{name}}}","chatgpt_plan_type":"plus"}}"""))
                 .TrimEnd('=').Replace('+', '-').Replace('/', '_');
             string jwt = $"e30.{claims}.test";
             return System.Text.Json.JsonSerializer.Serialize(new { auth_mode = "chatgpt", tokens = new
@@ -141,8 +141,15 @@ internal static class CodexLiteChecks
             check(cli.ExitCode == 0 && (await stderr + await stdout).Contains("ChatGPT", StringComparison.OrdinalIgnoreCase),
                 "real CLI recognizes a synthetic ChatGPT login without a refresh token");
         }
+        File.WriteAllText(file, first.Replace(".test", ".renewed"));
+        var renewed = CodexLiteLogin.Bind(owner, follower);
+        check(renewed != initial && initial.SameAccount(renewed) && File.ReadAllText(link).Contains(".renewed"),
+            "renewed tokens update the snapshot without changing the active Lite identity");
+        File.WriteAllText(file, Login("sample", "another-user"));
+        check(!initial.SameAccount(CodexLiteLogin.Bind(owner, follower)),
+            "different users in one workspace cannot share an active turn");
         File.WriteAllText(file, second);
-        check(File.ReadAllText(link).Contains("sample") && CodexLiteLogin.Bind(owner, follower) != initial &&
+        check(File.ReadAllText(link).Contains("sample") && !initial.SameAccount(CodexLiteLogin.Bind(owner, follower)) &&
             File.ReadAllText(link).Contains("change"), "in-place changes sync only at a Lite boundary");
         var previous = File.GetLastWriteTimeUtc(file);
         File.WriteAllText(file + ".next", first);
@@ -171,6 +178,9 @@ internal static class CodexLiteChecks
         CodexLiteLogin.Bind(owner, follower);
         check(File.ReadAllText(link).Contains("fixture-key") && !File.ReadAllText(link).Contains("unrelated"),
             "API key profiles share only the required login fields");
+        var oldKey = CodexLiteLogin.Bind(owner, follower);
+        File.WriteAllText(file, """{"OPENAI_API_KEY":"replacement-key"}""");
+        check(!oldKey.SameAccount(CodexLiteLogin.Bind(owner, follower)), "API key changes cannot bypass account checks");
         File.WriteAllText(file, second);
         using (var held = File.Open(link, FileMode.Open, FileAccess.Read, FileShare.Read))
             check(Rejected(() => CodexLiteLogin.Bind(owner, follower)) && File.ReadAllText(file) == second,

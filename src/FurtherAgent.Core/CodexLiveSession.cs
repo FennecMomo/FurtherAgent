@@ -26,6 +26,7 @@ internal sealed class CodexLiveSession : IAsyncDisposable
     private readonly bool lite;
     private readonly bool background;
     internal int TraceId => connection.TraceId;
+    internal CodexLiteLogin.Login? Login => connection.Login;
     private string? retryingTurn;
     internal bool ReadyForReset
     {

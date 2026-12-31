@@ -199,6 +199,24 @@ internal sealed class CodexBackgroundSession : IAsyncDisposable
         }
     }
 
+    // Called under operations. The writer can be newer than the browsing
+    // session. Compare against its launch credentials, not the reader's.
+    private async Task RefreshWriterAsync()
+    {
+        if (!lite || writer is not { } current) return;
+        var next = CodexLiteLogin.Prepare(home);
+        if (current.Login == next) return;
+        if (current.ReadyForRelease && uncertainUntil <= Environment.TickCount64)
+        {
+            await ReleaseWriterAsync(current);
+            return;
+        }
+        if (current.Login?.SameAccount(next) == true) return;
+        throw new IOException(current.Login?.Account is not null && next?.Account is not null
+            ? "桌面账号或工作区已切换，请等待当前任务结束后再试。"
+            : "登录信息已更新，无法确认是否为同一账号，请等待当前任务结束后再试。");
+    }
+
     internal async Task MutateAsync(Func<CodexLiveSession, Task> action, CancellationToken ct, bool requireLive = false)
     {
         await operations.WaitAsync(ct);
@@ -206,6 +224,8 @@ internal sealed class CodexBackgroundSession : IAsyncDisposable
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             if (requireLive && writer is null) throw new IOException("没有由接入端控制的活动任务。");
+            // Interrupts and answers to pending approvals belong to the old writer.
+            if (!requireLive) await RefreshWriterAsync();
             var live = await AcquireAsync(ct);
             try { await action(live); }
             catch (Exception ex) when (ex is SubmissionUncertainException or OperationCanceledException or TimeoutException)
@@ -242,11 +262,7 @@ internal sealed class CodexBackgroundSession : IAsyncDisposable
             {
                 if (writer is not { ReadyForRelease: true } retiring) return;
                 if (uncertainUntil > Environment.TickCount64) return;
-                writer = null;
-                await retiring.UnsubscribeAsync();
-                await retiring.DisposeAsync();
-                ConnectionDiagnostics.Record("codex", "writer-released", retiring.TraceId);
-                monitor.Pause(false);
+                await ReleaseWriterAsync(retiring);
             }
             finally { operations.Release(); }
         }
@@ -263,12 +279,25 @@ internal sealed class CodexBackgroundSession : IAsyncDisposable
         }
     }
 
+    private async Task ReleaseWriterAsync(CodexLiveSession retiring)
+    {
+        writer = null;
+        try
+        {
+            await retiring.UnsubscribeAsync();
+            await retiring.DisposeAsync();
+            ConnectionDiagnostics.Record("codex", "writer-released", retiring.TraceId);
+        }
+        finally { monitor.Pause(false); }
+    }
+
     internal async Task<AgentSettings> SettingsAsync(CancellationToken ct)
     {
         await operations.WaitAsync(ct);
         try
         {
             ObjectDisposedException.ThrowIf(disposed, this);
+            await RefreshWriterAsync();
             if (writer is { } current) return await current.SettingsAsync(ct);
         }
         finally { operations.Release(); }

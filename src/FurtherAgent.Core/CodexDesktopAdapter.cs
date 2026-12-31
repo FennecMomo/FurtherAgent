@@ -27,7 +27,6 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     private volatile CodexBackgroundSession? background;
     private string? sharedEndpoint;
     private CodexLiveSession? live;
-    private string? loginId;
     private volatile bool observed = true;
     private sealed class DesktopPipeUnavailable(Exception? cause = null)
         : IOException("无法连接 Codex 桌面。请在 B 上以同一 Windows 用户打开 Codex。", cause);
@@ -149,17 +148,17 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         if (lite is not null && !lite.Sessions().Any(s => s.Id == id))
             throw new IOException("此对话已重置，请重新选择工作区。");
         var endpoint = lite is null ? CodexSharedDesktop.Endpoint(home) : null;
-        string? currentLogin = lite is null ? null : CodexLiteLogin.Prepare(home);
+        if (lite is not null) CodexLiteLogin.Prepare(home);
         if (background is { } existing)
         {
-            if (existing.View.Id == id && (existing.Writing || (lite is not null
-                ? loginId == currentLogin : string.IsNullOrWhiteSpace(endpoint) && IsDesktopPipeMissing())))
+            if (existing.View.Id == id && (existing.Writing || lite is not null ||
+                string.IsNullOrWhiteSpace(endpoint) && IsDesktopPipeMissing()))
                 return existing.AttachCached(ct);
             if (existing.Writing) throw new IOException("当前会话仍在运行，请等待任务结束。");
             background = null;
             await existing.DisposeAsync();
         }
-        if (lite is not null) return await OpenBackgroundAsync(id, currentLogin, ct);
+        if (lite is not null) return await OpenBackgroundAsync(id, ct);
         if (live is not null && sessionId == id)
         {
             if (endpoint == sharedEndpoint || !live.ReadyForRelease)
@@ -192,7 +191,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         try { await ConnectAsync(ct); }
         catch (DesktopPipeUnavailable) when (OperatingSystem.IsWindows())
         {
-            return await OpenBackgroundAsync(id, null, ct);
+            return await OpenBackgroundAsync(id, ct);
         }
         string discoveredOwner = await CodexThreadActivation.ActivateAsync(id, CodexThreadActivation.Open, async token =>
         {
@@ -217,7 +216,7 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         catch (TimeoutException) { throw new IOException("桌面会话已打开，但未及时收到快照，请稍后重新选择该会话。"); }
     }
 
-    private async Task<SessionView> OpenBackgroundAsync(string id, string? currentLogin, CancellationToken ct)
+    private async Task<SessionView> OpenBackgroundAsync(string id, CancellationToken ct)
     {
         var session = await CodexBackgroundSession.OpenAsync(home, id, ct, lite: lite is not null);
         session.Changed += view => { if (ReferenceEquals(background, session)) Changed?.Invoke(view); };
@@ -226,7 +225,6 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         session.Faulted += error => { if (ReferenceEquals(background, session)) Faulted?.Invoke(error); };
         background = session;
         sessionId = id;
-        loginId = currentLogin;
         session.SetObserved(observed);
         return session.View;
     }
@@ -337,7 +335,6 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     }
     public async Task<AgentSettings> SettingsAsync(CancellationToken ct)
     {
-        await RefreshLiteLoginAsync(ct);
         if (live is { } liveSession) return await liveSession.SettingsAsync(ct);
         if (background is { } local) return await local.SettingsAsync(ct);
         JsonNode? value;
@@ -411,19 +408,9 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
         if (result["result"]?["applied"]?.GetValue<bool>() != true) throw new IOException("桌面未应用会话权限。");
     }
     public Task SendAsync(string text, CancellationToken ct) => SendMessageAsync(text, false, ct);
-    private async Task RefreshLiteLoginAsync(CancellationToken ct)
-    {
-        // An already-open CLI caches its account. Reopen the same idle thread
-        // before submission, never interrupt an active turn or replay a request.
-        if (lite is null || sessionId is null || CodexLiteLogin.Prepare(home) == loginId) return;
-        if (background?.Writing == true) throw new IOException("桌面登录已更换，请等待当前任务结束后再试。");
-        var resumed = await AttachAsync(sessionId, ct);
-        Changed?.Invoke(resumed);
-    }
     private async Task SendMessageAsync(string text, bool questionReply, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(text) || text.Length > 100000) throw new ArgumentException("消息不能为空或超过 100000 字符。");
-        await RefreshLiteLoginAsync(ct);
         if (live is { } liveSession) { await liveSession.SendAsync(text, ct, questionReply); return; }
         if (background is { } local) { await local.MutateAsync(s => s.SendAsync(text, ct, questionReply), ct); return; }
         SessionView view;
@@ -445,7 +432,6 @@ public sealed class CodexDesktopAdapter : IAgentAdapter
     }
     public async Task RespondAsync(string requestId, string decision, JsonNode? response, CancellationToken ct)
     {
-        if (requestId.StartsWith("codex-recovery:", StringComparison.Ordinal)) await RefreshLiteLoginAsync(ct);
         if (live is { } liveSession) { await liveSession.RespondAsync(requestId, decision, response, ct); return; }
         if (background is { } local)
         {
